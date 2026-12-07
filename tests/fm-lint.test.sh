@@ -241,12 +241,17 @@ test_canonical_partitions_preserve_full_lint() {
   mkdir -p "$tmp/balanced/bin/backends" "$tmp/balanced/tests"
   cp "$LINT" "$tmp/balanced/bin/fm-lint.sh"
   chmod +x "$tmp/balanced/bin/fm-lint.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%060000d\n", 0 }' > "$tmp/balanced/bin/heavy-a.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%060000d\n", 0 }' > "$tmp/balanced/tests/suite-a.test.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%059000d\n", 0 }' > "$tmp/balanced/bin/heavy-b.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%059000d\n", 0 }' > "$tmp/balanced/tests/suite-b.test.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%058000d\n", 0 }' > "$tmp/balanced/bin/heavy-c.sh"
-  awk 'BEGIN { printf "#!/usr/bin/env bash\n#%058000d\n", 0 }' > "$tmp/balanced/tests/suite-c.test.sh"
+  # Size the three same-sized bin/tests pairs above the copied script itself
+  # (wc -c bytes, the same measure the packer uses), so the pairs stay the
+  # largest roots and land one pair per partition whatever the script weighs.
+  lintw=$(wc -c < "$tmp/balanced/bin/fm-lint.sh" | tr -d '[:space:]')
+  mkheavy() { awk -v n="$2" 'BEGIN { printf "#!/usr/bin/env bash\n#"; for (i=0; i<n; i++) printf "0"; printf "\n" }' > "$1"; }
+  mkheavy "$tmp/balanced/bin/heavy-a.sh" "$((lintw + 3000))"
+  mkheavy "$tmp/balanced/tests/suite-a.test.sh" "$((lintw + 3000))"
+  mkheavy "$tmp/balanced/bin/heavy-b.sh" "$((lintw + 2000))"
+  mkheavy "$tmp/balanced/tests/suite-b.test.sh" "$((lintw + 2000))"
+  mkheavy "$tmp/balanced/bin/heavy-c.sh" "$((lintw + 1000))"
+  mkheavy "$tmp/balanced/tests/suite-c.test.sh" "$((lintw + 1000))"
   for part in 1of3 2of3 3of3; do
     selected=$(cd "$tmp/balanced" && ./bin/fm-lint.sh --partition "$part" --list-files) \
       || fail "balanced fixture partition $part failed"
@@ -264,7 +269,7 @@ test_canonical_partitions_preserve_full_lint() {
   [ "$(LC_ALL=C sort "$tmp/union4")" = "$all" ] || fail "four lint partitions lose or duplicate canonical roots"
   CI=false GITHUB_ACTIONS=false "$LINT" --partition 1of3 --list-files >/dev/null \
     || fail "generic <k>of<n> must accept 1of3"
-  for option in 0of3 4of3 1of2 2of2 1of4 0of2 3of2 1of0; do
+  for option in 0of3 4of3 0of2 3of2 1of0; do
     rc=0
     "$LINT" --partition "$option" --list-files > "$tmp/refused" 2>&1 || rc=$?
     [ "$rc" = 2 ] || fail "invalid partition $option was not refused"
