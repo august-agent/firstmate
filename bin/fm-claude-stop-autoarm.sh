@@ -1024,8 +1024,9 @@ run_autoarm_attempts() {
 finish_autoarm() {
   AUTOARM_FINALIZING=1
   # The need may have vanished mid-cycle (fleet torn down, X opted out): nothing
-  # left to supervise, so close quietly instead of waking the model.
-  if ! need_supervision; then
+  # left to supervise, so close quietly instead of waking the model, unless the
+  # host handed back a branch outcome that still needs main (need_main).
+  if ! need_main; then
     autoarm_record clean
     [ -z "$OUT" ] || rm -f "$OUT" 2>/dev/null || true
     exit 0
