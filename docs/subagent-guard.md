@@ -40,12 +40,7 @@ It says nothing about whether the resulting brief, project, or delivery mode is 
 It classifies the tool NAME by shape rather than against a fixed list.
 The tracked Claude PreToolUse matcher is `.*`, so every Claude tool name reaches the script and the script is the single owner of classification.
 A stem-enumerating matcher would reintroduce the fail-open-by-enumeration problem this guard exists to solve, because any future tool name outside the matcher would be silently missed before the script could inspect it.
-A tool is delegation-shaped when its normalized lowercase name contains one of these stems:
-
-```text
-agent  subagent  task  workflow  cron  schedul  worktree
-delegate  spawn  dispatch  handoff  remote  sendmessage  monitor
-```
+A tool is delegation-shaped when its normalized lowercase name contains a stem listed in `DELEGATION_STEMS` in `bin/fm-subagent-pretool-check.sh`, the authoritative classification owner.
 
 Three exclusions keep the shape test from producing false positives.
 
@@ -136,7 +131,8 @@ It costs one line and removes the failure mode where a rename or a rollback sile
 The shipped hook fires only in a genuine firstmate primary home, using the shared predicate `fm_primary_scope_matches` from `bin/fm-primary-scope-lib.sh`.
 This is the same predicate `bin/fm-sessionstart-nudge.sh` and `bin/fm-turnend-guard.sh` use, so the three tracked primary-scoped hooks cannot drift apart.
 
-A home is in scope when it has `AGENTS.md`, a `bin/` directory, an existing state directory, and either a plain checkout where git-dir equals git-common-dir or a valid `.fm-secondmate-home` marker.
+A home is in scope when `FM_TASK_ID` is unset, it has `AGENTS.md`, a `bin/` directory, an existing state directory, and either a plain checkout where git-dir equals git-common-dir or a valid `.fm-secondmate-home` marker.
+`FM_TASK_ID` makes the predicate inert unconditionally first, because a firstmate-repo task worktree inherits every tracked hook registration from the primary checkout; each harness's own registration (`.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`, the `.grok/hooks/*.json` files, and the omp/opencode/pi extensions) also short-circuits on it before ever invoking the script ([`tests/fm-primary-hook-scope.test.sh`](../tests/fm-primary-hook-scope.test.sh)).
 A marked secondmate home is in scope on purpose: it operates its own fleet and must dispatch through it for the same durability reasons.
 
 A crewmate's disposable task worktree is a linked git worktree, which is the shape `bin/fm-spawn.sh` always hands out, so it is out of scope.
@@ -194,7 +190,7 @@ Applicability turns on one question: does the harness expose built-in delegation
 
 ### Antigravity, verified and wired
 
-Antigravity CLI exposes multi-agent and task delegation tools, including `invoke_subagent` and `define_subagent`.
+Antigravity CLI exposes multi-agent and task delegation tools, including `invoke_subagent`, `define_subagent`, and `swarm`.
 In `.agents/hooks.json`, a PreToolUse hook matching `.*` invokes `bin/fm-subagent-pretool-check.sh --agy`.
 In primary and secondmate homes, delegation creation is denied with `{"decision":"deny","reason":"[subagent-dispatch] ..."}` while observation tools `manage_subagents` and `manage_task` remain permitted.
 Linked crewmate worktrees and foreign checkouts stand down cleanly.
