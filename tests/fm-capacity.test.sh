@@ -435,6 +435,29 @@ test_fixed_cap_scenarios() {
   pass "fixed caps print pinned report, document, and --admit output with room and over their floors"
 }
 
+# A lane waiting only on its PR (pr= in its record) holds no lane against a
+# fixed cap: the cap counts lanes still building.
+test_pr_waiting_lanes_do_not_count() {
+  local home fakebin out rc
+  home=$(make_home prwait 3 0)
+  fakebin=$(make_probes "$TMP_ROOT/p-prwait" 0.50 60 8 20971520)
+  printf '3\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'free_lanes=0 reason=full lanes=3 target=3' "three building lanes fill a cap of 3"
+  fm_write_meta "$home/state/ship-0.meta" "kind=ship" "mode=no-mistakes" "pr=https://github.com/o/r/pull/1"
+  fm_write_meta "$home/state/ship-1.meta" "kind=ship" "mode=no-mistakes" "pr=https://github.com/o/r/pull/2"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$out" 'free_lanes=2 reason=ok lanes=3 target=3' "two lanes waiting on their PR free two lanes"
+  assert_contains "$out" '2 of them only wait on their PR and do not count' "the summary says why"
+  out=$(run_capacity_jq "$home" "$fakebin" --admit); rc=$?
+  expect_code 0 "$rc" "admit with PR-waiting lanes under the cap"
+  printf '1\n' > "$home/config/lane-capacity"
+  out=$(run_capacity_jq "$home" "$fakebin" --admit); rc=$?
+  expect_code 75 "$rc" "one building lane fills a cap of 1"
+  assert_contains "$out" 'full: 1 of 1 lanes' "full counts building lanes only"
+  pass "lanes only waiting on their PR do not count against a fixed cap"
+}
+
 test_publish_document() {
   local home fakebin rc doc mode i
   home=$(make_home publish 2 1)
@@ -455,7 +478,7 @@ test_publish_document() {
   assert_equals 'fm-lane-capacity.v1|lanes-a|2|1|ship-0,ship-1|6|ok|alpha,beta|probe|19.2|32|0.06|4|null|null' \
     "$(printf '%s\n' "$doc" | jq -r '[.schema,.home,.lanes.count,.lanes.pr_ready,(.lanes.ids | join(",")),.cap.target,.cap.status,(.projects | join(",")),.pressure.basis,.pressure.avail_gb,.pressure.total_gb,.pressure.runq_per_core,.limits.min_avail_gb,.limits.max_load1,.quota] | map(tostring) | join("|")')" \
     "the published document must carry lanes, cap, projects, and probe pressure"
-  assert_equals 'true|4|not-configured|not-configured|1791484127|[1791484127]|true' \
+  assert_equals 'true|5|not-configured|not-configured|1791484127|[1791484127]|true' \
     "$(printf '%s\n' "$doc" | jq -r '[.verdict.admit,.verdict.free_lanes,.reserve.flag,.captain,.boot_id,(.boots | tojson),(.watcher_beat_age_s < 60)] | map(tostring) | join("|")')" \
     "the published document must carry the verdict, boots, and watcher age"
   mode=$(stat -c %a "$home/state/lane-capacity.json" 2>/dev/null || /usr/bin/stat -f %Lp "$home/state/lane-capacity.json")
@@ -561,6 +584,7 @@ test_watcher_publishes_only_when_opted_in() {
 test_no_target_prints_counts_only
 test_no_target_never_prints_constrained_line
 test_target_yields_open_lanes_and_full
+test_pr_waiting_lanes_do_not_count
 test_host_constraints_close_lanes
 test_unavailable_probes_degrade
 test_invalid_target_is_reported
