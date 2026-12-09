@@ -39,7 +39,10 @@
 # malformed file reports target=invalid reason=invalid-target, names the
 # problem and its line on stderr, and exits 1.
 #
-# With a target, free_lanes is target minus lanes (never below 0), unless a
+# With a target, free_lanes is target minus the lanes still building (never
+# below 0): a lane whose record has a pr= line is only waiting on its PR
+# (review or a merge queue), does not count against the cap, and is reported
+# as pr_ready. That holds unless a
 # constraint holds, in which case free_lanes=0 and reason names every
 # constraint, comma-separated, in this order:
 #   cpu       probe basis: 1-minute load average >= logical cores
@@ -1145,7 +1148,8 @@ case "$target" in
   none) reason=no-target ;;
   invalid) reason=invalid-target ;;
   *)
-    free_lanes=$((target - lanes))
+    building=$((lanes - pr_ready))
+    free_lanes=$((target - building))
     [ "$free_lanes" -ge 0 ] || free_lanes=0
     if [ -n "$constraints" ]; then
       free_lanes=0
@@ -1155,7 +1159,7 @@ case "$target" in
       admit=true
     else
       reason=full
-      reasons="full: $lanes of $target lanes
+      reasons="full: $building of $target lanes
 "
       pub_reasons=$reasons
     fi
@@ -1202,7 +1206,7 @@ if [ "$mode" = report ]; then
   case "$target" in
     none) [ "$cap_mode" = auto ] || echo "Lanes: $lanes running, no target set (config/lane-capacity absent)." ;;
     invalid) echo "Lanes: $lanes running, target unreadable ($target_error)." ;;
-    *) [ "$cap_mode" = auto ] || echo "Lanes: $lanes running of $target target, $free_lanes open." ;;
+    *) [ "$cap_mode" = auto ] || echo "Lanes: $lanes running of $target target, $free_lanes open.$([ "$pr_ready" -eq 0 ] || echo " $pr_ready of them only wait on their PR and do not count.")" ;;
   esac
   [ "$secondmates" -eq 0 ] || echo "Secondmates: $secondmates (hold no lane)."
   mem_text="${mem_free_pct}%"; [ "$mem_free_pct" != unknown ] || mem_text=unknown
