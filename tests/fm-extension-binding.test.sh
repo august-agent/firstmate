@@ -1374,6 +1374,32 @@ FM_HOME="$H_IDENTICAL" "$PROCEVENT" start identical-source > "$TMP_ROOT/identica
 assert_present "$H_IDENTICAL/state/procevent-inbox/identical-source.4.result" "handled host evidence suppressed a fresh failure"
 assert_absent "$H_IDENTICAL/state/procevent-inbox/identical-source.4.handled" "fresh failure inherited acknowledgement"
 pass "genuine evidence cannot suppress the first host error, and handled errors do not suppress fresh failures"
+for handled_sequence in 1 2 4; do
+  FM_HOME="$H_IDENTICAL" "$PROCEVENT" handled identical-source "$handled_sequence" >/dev/null
+done
+fm_touch_epoch "$(( $(date +%s) - 3 * 86400 ))" "$H_IDENTICAL/state/procevent-inbox/"identical-source.*.handled
+assert_contains "$(FM_HOME="$H_IDENTICAL" "$PROCEVENT" reconcile)" "pruned=4" \
+  "results of an external adapter handled three days ago were not pruned"
+for identical_leftover in "$H_IDENTICAL/state/procevent-inbox/"identical-source.[1-4].*; do
+  [ ! -e "$identical_leftover" ] || fail "pruning left an external result file behind: $identical_leftover"
+done
+FM_HOME="$H_IDENTICAL" "$PROCEVENT" start identical-source > "$TMP_ROOT/identical-after-prune.out" \
+  || fail "a start after pruning failed"
+# The reconcile above also restarts the source, so its listener may be the one
+# that captures, some time after this start found the source already owned.
+for _ in $(seq 1 600); do
+  first_result "$H_IDENTICAL" identical-source >/dev/null && break
+  sleep 0.05
+done
+identical_files=$(ls -A "$H_IDENTICAL/state/procevent-inbox")
+for identical_leftover in "$H_IDENTICAL/state/procevent-inbox/"identical-source.[1-4].*; do
+  [ ! -e "$identical_leftover" ] || fail "an external result reused a pruned number; inbox: $identical_files"
+done
+assert_present "$H_IDENTICAL/state/procevent-inbox/identical-source.5.result" \
+  "a host failure that came back after its handled evidence was pruned was not reported; inbox: $identical_files"
+assert_absent "$H_IDENTICAL/state/procevent-inbox/identical-source.5.handled" \
+  "a host failure that came back after pruning inherited acknowledgement"
+pass "external results are pruned with their sidecars, and the same failure coming back is reported under a new number"
 fi
 
 # --- registration, invocation, unhandled capture, and binding retirement -----

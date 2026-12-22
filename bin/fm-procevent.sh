@@ -104,12 +104,17 @@
 #            once that group is empty.
 #            Extension invocation cleanup refusals count as `uncertain`;
 #            docs/configuration.md owns their failure-wake and recovery policy.
+#            Finally deletes one bounded batch of results handled more than two
+#            days ago, counted as `pruned`. An unhandled result is never
+#            deleted, and a pruned number is never used again: see "result
+#            numbering and retention" in bin/fm-procevent-lib.sh.
 # handled    Durably and idempotently record that a captured result has been
 #            fully handled: <source-id> <sequence>. Prints "handled: id seq"
 #            the first time for that exact source-and-sequence generation and
 #            "already-handled: id seq" on every repeat call, atomically
 #            deduplicated so a paired external effect is never authorized
-#            twice. Until this is called, the result stays eligible for
+#            twice, and a result pruned since counts as already handled.
+#            Until this is called, the result stays eligible for
 #            bounded re-announcement on every reconcile (with
 #            config/procevent-publish-once, whenever its wake is no longer
 #            queued). Marking a result handled does not retire its
@@ -734,13 +739,6 @@ extension_source_request_id() {  # <adapter> <source-id> <next-sequence> <regist
   printf 'sha256:%s\n' "$digest"
 }
 
-next_result_sequence() {  # <source-id>
-  local id=$1 inbox seq=1
-  inbox=$(fm_procevent_inbox_dir "$STATE")
-  while [ -e "$inbox/$id.$seq.result" ]; do seq=$((seq + 1)); done
-  printf '%s\n' "$seq"
-}
-
 register_extension_locks_release() {  # <source-id>
   extension_lifecycle_lock_release
   fm_procevent_source_lock_release "$1"
@@ -1068,7 +1066,7 @@ cmd_start_public() {
 
 cmd_start() {
   local id=${1-} adapter out rc claimed bound_rc published_capture=0 handled_capture=0 self_announcing=0 task_owner='' task_pending
-  local extension_owner=0 extension_load_state extension_sequence='' extension_request_id=''
+  local extension_owner=0 extension_load_state extension_sequence='' extension_request_id='' inbox=''
   fm_procevent_source_id_valid "$id" || die "source id must be path-safe: $id"
   require_runner_group
   fm_procevent_source_lock_acquire "$id" || die "cannot lock source: $id"
@@ -1106,8 +1104,13 @@ cmd_start() {
         fm_procevent_source_lock_release "$id"
         die "the tracked extension host is unavailable"
       }
-      extension_sequence=$(next_result_sequence "$id") \
-        || { fm_procevent_source_lock_release "$id"; die "cannot derive extension request sequence: $id"; }
+      # Refused before numbering can write through a substituted inbox; the
+      # capture boundary below validates the directory itself.
+      inbox=$(fm_procevent_inbox_dir "$STATE")
+      if [ -L "$inbox" ] || ! extension_sequence=$(fm_procevent_next_sequence "$inbox" "$id"); then
+        fm_procevent_source_lock_release "$id"
+        die "cannot derive extension request sequence: $id"
+      fi
       extension_request_id=$(extension_source_request_id "$adapter" "$id" "$extension_sequence" \
         "$FM_PROCEVENT_EXTENSION_REGISTRATION_TOKEN" "$FM_PROCEVENT_EXTENSION_PACKAGE_DIGEST") \
         || { fm_procevent_source_lock_release "$id"; die "cannot derive extension request identity: $id"; }
@@ -1232,7 +1235,7 @@ cmd_start() {
   # it is outside this confused-agent-grade boundary.
   export FM_PROCEVENT_IN_RUNNER=1
   start_owner_guard "$id" || die "cannot start the runner's owner guard: $id"
-  local launch_floor runner inbox reservation_dir staging launch_ready launch_reply launch_pid
+  local launch_floor runner reservation_dir staging launch_ready launch_reply launch_pid
   launch_floor=$(fm_procevent_launch_floor_seconds) \
     || die "FM_PROCEVENT_LAUNCH_FLOOR_SECONDS must be whole seconds from $FM_PROCEVENT_LAUNCH_FLOOR_MIN_SECONDS to $FM_PROCEVENT_LAUNCH_FLOOR_MAX_SECONDS"
   if [ "$extension_owner" -eq 1 ]; then
@@ -1258,6 +1261,10 @@ cmd_start() {
     runner="$id.runner"
   else
     runner=$(runner_file "$id")
+    # A source that hands its result over only once must not be polled when the
+    # result could not then be numbered, so unusable numbering stops it here.
+    fm_procevent_next_sequence "$(fm_procevent_inbox_dir "$STATE")" "$id" >/dev/null \
+      || die "cannot derive the next result number: $id"
   fi
 
   case "$MAX_OUTPUT_BYTES" in ''|*[!0-9]*) die "FM_PROCEVENT_MAX_OUTPUT_BYTES must be a nonnegative integer" ;; esac
@@ -1309,7 +1316,7 @@ cmd_start() {
       "$FM_PROCEVENT_EXTENSION_VERSION" "$FM_PROCEVENT_EXTENSION_CAPABILITY_VERSION" \
       "$FM_PROCEVENT_EXTENSION_PACKAGE_DIGEST" "$FM_PROCEVENT_EXTENSION_BINDING_DIGEST" \
       "$CLAIM_TOKEN" "$runner" "$out" "$$" "$(fm_pid_identity "$$")" "$MAX_OUTPUT_BYTES" \
-      "$launch_ready" -- "${ARGV[@]}" > "$launch_reply" &
+      "$launch_ready" "$extension_sequence" -- "${ARGV[@]}" > "$launch_reply" &
     launch_pid=$!
     while [ ! -s "$REG/$launch_ready" ] && kill -0 "$launch_pid" 2>/dev/null; do sleep 0.01; done
     fm_procevent_source_lock_release "$id" \
@@ -1423,6 +1430,8 @@ EOF
 
   if [ "$extension_owner" -eq 1 ]; then
     durable="./$durable"
+    # As in fm_procevent_capture: the committed file already holds the number.
+    fm_procevent_high_water_raise . "$id" "$(fm_procevent_result_sequence "$durable")" || :
   fi
 
   if [ "$extension_owner" -eq 1 ]; then
@@ -1852,7 +1861,7 @@ stranded_leaderless_detail() {  # <source-id>
 
 cmd_reconcile() {
   local rec id published started=0 stopped=0 uncertain=0 failed=0 claim owner pid token identity claim_state stop_state task_pending
-  local launch_identity launch_stamp launch_mark unconfirmed entry
+  local launch_identity launch_stamp launch_mark unconfirmed entry inbox pruned
   local self_announce_grace=${FM_PROCEVENT_SELF_ANNOUNCE_GRACE_SECS:-60}
   local -a launched=()
   case "$self_announce_grace" in ''|*[!0-9]*) self_announce_grace=60 ;; esac
@@ -1863,6 +1872,13 @@ cmd_reconcile() {
     || die "FM_PROCEVENT_LAUNCH_CONFIRM_SECONDS must be whole seconds from $FM_PROCEVENT_LAUNCH_CONFIRM_MIN_SECONDS to $FM_PROCEVENT_LAUNCH_CONFIRM_MAX_SECONDS"
   owner_lease_refresh
   published=$(publish_pending '' "$self_announce_grace")
+  # Seeded once here, before any launch, so the runners a first cycle starts do
+  # not each read the whole inbox to number their own source. A failure is left
+  # to the runner that needs the seed, which refuses to start and says why.
+  inbox=$(fm_procevent_inbox_dir "$STATE")
+  if [ -d "$inbox" ] && [ ! -L "$inbox" ]; then
+    fm_procevent_sequence_seed "$inbox" || :
+  fi
 
   # Stop a runner this home owns whose source is no longer registered. Without
   # this, unregistering a source that never completes leaves its child blocked
@@ -2008,8 +2024,10 @@ cmd_reconcile() {
       fi
     done
   fi
-  printf 'reconciled: published=%s started=%s stopped=%s uncertain=%s failed=%s\n' \
-    "$published" "$started" "$stopped" "$uncertain" "$failed"
+  # Last, so deleting old results never delays a publication or a launch.
+  pruned=$(fm_procevent_prune_handled "$STATE")
+  printf 'reconciled: published=%s started=%s stopped=%s uncertain=%s failed=%s pruned=%s\n' \
+    "$published" "$started" "$stopped" "$uncertain" "$failed" "$pruned"
   [ "$failed" -eq 0 ]
 }
 

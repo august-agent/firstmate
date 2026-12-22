@@ -95,10 +95,15 @@ my ($registry_fd, $inbox_fd, $reservation_fd, $id, $adapter, $extension_id, $ext
     $runner_pid, $claim_identity, $limit, @command) = @ARGV;
 my $launch_ready_name;
 $launch_ready_name = shift @command if @command && $command[0] ne "--";
+# The caller derives where numbering starts, since bin/fm-procevent-lib.sh owns
+# the high-water mark; a free number is still confirmed against the inbox below.
+my $first_sequence = 1;
+$first_sequence = shift @command if @command && $command[0] ne "--";
 die "missing command\n" unless @command && shift(@command) eq "--";
 die "invalid limit\n" unless defined $limit && $limit =~ /\A\d+\z/;
 die "invalid launch boundary\n" if defined($launch_ready_name)
   && $launch_ready_name !~ /\A\.[A-Za-z0-9._-]{1,384}\.launch-ready\z/;
+die "invalid sequence\n" unless $first_sequence =~ /\A[1-9][0-9]{0,15}\z/;
 our ($registry_dir, $registry, $reservation_dir, $reservation_root, $sequence);
 
 sub fail { die "capture failed: $_[0]\n"; }
@@ -312,8 +317,9 @@ if (defined $host_error) {
     exit 0;
   }
 }
-$sequence = 1;
-$sequence++ while -e "$id.$sequence.result" || -l "$id.$sequence.result";
+$sequence = $first_sequence;
+$sequence++ while -e "$id.$sequence.result" || -l "$id.$sequence.result"
+  || -e "$id.$sequence.handled" || -l "$id.$sequence.handled";
 my $prefix = "$id.$sequence";
 my $nonce = ".$prefix.$$";
 my $result_tmp = "$nonce.result";
