@@ -778,16 +778,22 @@ retirement_capture_scan() {
   [ -d "$inbox" ] && [ ! -L "$inbox" ] || die "remote reply inbox is unsafe"
   for path in "$inbox/$sid".*.result "$inbox/$sid".*.adapter "$inbox/$sid".*.handled; do
     [ -e "$path" ] || [ -L "$path" ] || continue
-    [ -f "$path" ] && [ ! -L "$path" ] || die "remote reply capture is unsafe: $path"
+    [ -f "$path" ] && [ ! -L "$path" ] || {
+      # Pruned since the check above, as handled results may be at any moment.
+      [ -e "$path" ] || [ -L "$path" ] || continue
+      die "remote reply capture is unsafe: $path"
+    }
   done
   for path in "$inbox/$sid".*.result; do
     [ -e "$path" ] || continue
     base=${path%.result}
     seq=${base##*.}
     case "$seq" in ''|*[!0-9]*) die "remote reply capture has an invalid generation: $path" ;; esac
-    [ -f "$base.adapter" ] && [ ! -L "$base.adapter" ] \
+    # Pruning removes the result before its adapter record and its marker, so
+    # either one missing means nothing once the result itself is gone.
+    [ -f "$base.adapter" ] && [ ! -L "$base.adapter" ] || [ ! -e "$path" ] \
       || die "remote reply capture has no safe adapter record: $path"
-    [ -e "$base.handled" ] || pending=$((pending + 1))
+    [ -e "$base.handled" ] || [ ! -e "$path" ] || pending=$((pending + 1))
   done
   RETIREMENT_PENDING=$pending
   RETIREMENT_INBOX=$inbox

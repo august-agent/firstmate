@@ -3487,6 +3487,12 @@ This section is the single owner of the runner's operating contract.
 
 - Process-event commands resolve the state root to its physical directory before validating it and deriving paths, so a home reached through a symlinked ancestor behaves like its physical spelling while an unsafe target directory remains refused.
 - Registration writes one private record under `state/procevent/`, and a completed result plus its immutable adapter identity are captured under `state/procevent-inbox/` before any announcement or event can reference it.
+- A result number is never reused for a source: the next one comes from a private per-source high-water mark in `state/procevent-inbox/`, which outlives the results themselves.
+  An inbox from before that mark existed is numbered on from its highest existing result, and a source whose mark cannot be read refuses to start rather than guess.
+- Results handled more than two days ago are deleted with their sidecar records, in bounded batches at the end of each `reconcile`, so a large backlog drains over many cycles.
+  An unhandled result is never deleted, at any age.
+  A source that still has a runner from before the mark existed is left alone until that runner captures or exits, because such a runner would reuse the numbers pruning freed.
+  Never clear the inbox by hand; that also deletes the marks that keep numbers unique.
 - By default, results are published as ordinary `check` wakes carrying the source id and committed result sequence through the existing durable wake queue, so the runner adds no second notification control plane.
 - The self-announcing adapter exception and its fail-safe ordering are defined below.
 - The watcher delivers a queued result on its ordinary cycle by reporting it as an actionable `check` wake, so a default or fallback publication reaches firstmate through the same rewake path every other wake uses and never waits for a manual drain.
@@ -3505,6 +3511,7 @@ On every cycle, the watcher's `reconcile`:
 - Republishes every captured result without a durable handled acknowledgement, regardless of earlier publication; with [`config/procevent-publish-once`](#process-event-publish-once-configprocevent-publish-once), it skips a result whose identical `check` wake is still queued.
 - Restarts a source whose owner is gone.
 - Stops this home's runner if its registration disappeared unexpectedly.
+- Deletes one bounded batch of long-handled results, under the retention rule above.
 
 In supported steady state, a home with no registered source runs nothing, generates no state, and keeps its ordinary cadence.
 

@@ -1087,6 +1087,218 @@ fm_procevent_capture_reservation_remove_claim() {  # <state> <claim-token>
   done
 }
 
+# --- result numbering and retention -----------------------------------------
+# A result number is never handed out twice for one source, even after its files
+# are gone, because a wake, a steering note, or an agent may still name it.
+# `.<source-id>.high-water` in the inbox holds the highest number known used,
+# and this invariant carries the whole scheme: every number ever committed
+# either still has a file in the inbox or is at or below that mark. A capture
+# commits its result BEFORE raising the mark, so a crash between the two leaves
+# the committed file holding its own number, and pruning raises the mark BEFORE
+# it deletes anything. The next number is therefore the first free one above the
+# mark.
+#
+# A source has no mark until its first capture or prune under this scheme, and
+# starts from `.sequence-seed` until then: the highest number per source, taken
+# from one read of the whole inbox and kept so no later source lists it again.
+# That seed can only go stale by a runner started before this scheme existed,
+# which counts up from 1 and so only ever extends the run the next-number probe
+# walks past.
+#
+# That older runner is also why pruning needs proof it is gone: it would reuse
+# the first number pruning freed. A mark is that proof, since only a runner that
+# honours marks, holding the source's one claim, or a prune that found the
+# source unclaimed can have written it.
+
+FM_PROCEVENT_HANDLED_RETENTION_SECONDS=172800
+# Bounds on one prune pass. Each source costs a lock, so sources are bounded
+# apart from results.
+FM_PROCEVENT_PRUNE_RESULTS_PER_PASS=2000
+FM_PROCEVENT_PRUNE_SOURCES_PER_PASS=16
+
+fm_procevent_high_water_path() { printf '%s/.%s.high-water\n' "$1" "$2"; }  # <inbox> <source-id>
+
+# fm_procevent_high_water_load <inbox> <source-id>
+# 0 = printed the mark, 1 = this source has none yet, 2 = unreadable. An
+# unreadable mark is never treated as an absent one, which would restart the
+# numbering it protects.
+fm_procevent_high_water_load() {
+  local file value extra
+  file=$(fm_procevent_high_water_path "$1" "$2")
+  [ -e "$file" ] || [ -L "$file" ] || return 1
+  [ -f "$file" ] && [ ! -L "$file" ] || return 2
+  {
+    IFS= read -r value && ! IFS= read -r extra
+  } < "$file" || return 2
+  case "$value$extra" in ''|0?*|*[!0-9]*) return 2 ;; esac
+  [ "${#value}" -le 15 ] || return 2
+  printf '%s\n' "$value"
+}
+
+# fm_procevent_high_water_raise <inbox> <source-id> <sequence>
+# Durably raise the mark to at least <sequence>. The one unlocked writer is a
+# capture, whose number is above every other file of its source, so a
+# simultaneous prune can at worst leave the mark below a result that still
+# exists, which the invariant above allows.
+fm_procevent_high_water_raise() {
+  local current status
+  current=$(fm_procevent_high_water_load "$1" "$2")
+  status=$?
+  [ "$status" -ne 2 ] || return 1
+  [ "$status" -ne 0 ] || [ "$current" -lt "$3" ] || return 0
+  perl -MFcntl=:DEFAULT -MIO::Handle -e '
+    use strict;
+    use warnings;
+    my ($path, $sequence) = @ARGV;
+    my $tmp = "$path.$$";
+    unlink $tmp;
+    sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600) or exit 1;
+    unless (print({$out} "$sequence\n") && $out->flush && $out->sync && close($out)
+      && rename($tmp, $path)) {
+      unlink $tmp;
+      exit 1;
+    }
+  ' "$(fm_procevent_high_water_path "$1" "$2")" "$3"
+}
+
+# fm_procevent_sequence_seed <inbox>
+# Record the highest number in use per source, once per inbox.
+fm_procevent_sequence_seed() {
+  local seed="$1/.sequence-seed"
+  if [ -e "$seed" ] || [ -L "$seed" ]; then
+    [ -f "$seed" ] && [ ! -L "$seed" ]
+    return
+  fi
+  perl -MFcntl=:DEFAULT -MIO::Handle -e '
+    use strict;
+    use warnings;
+    my ($inbox, $seed) = @ARGV;
+    my %highest;
+    opendir(my $dir, $inbox) or exit 1;
+    while (defined(my $name = readdir($dir))) {
+      $name =~ /\A([A-Za-z0-9_-][A-Za-z0-9._-]*)\.([0-9]{1,15})\.(?:result|handled)\z/ or next;
+      $highest{$1} = 0 + $2 if !exists $highest{$1} || $2 > $highest{$1};
+    }
+    my $tmp = "$seed.$$";
+    unlink $tmp;
+    sysopen(my $out, $tmp, O_WRONLY | O_CREAT | O_EXCL, 0600) or exit 1;
+    my $written = 1;
+    $written &&= print {$out} "$_\t$highest{$_}\n" for sort keys %highest;
+    unless ($written && $out->flush && $out->sync && close($out) && rename($tmp, $seed)) {
+      unlink $tmp;
+      exit 1;
+    }
+  ' "$1" "$seed"
+}
+
+# fm_procevent_next_sequence <inbox> <source-id>
+# Print the number the next capture of this source takes. It reserves nothing,
+# so a start that captures nothing leaves the number for the next one. A number
+# that has only a handled marker is skipped too: a result committed there would
+# count as handled before anyone read it.
+fm_procevent_next_sequence() {
+  local inbox=$1 id=$2 seq
+  [ -d "$inbox" ] || { printf '1\n'; return 0; }
+  seq=$(fm_procevent_high_water_load "$inbox" "$id")
+  case "$?" in
+    0) ;;
+    1)
+      fm_procevent_sequence_seed "$inbox" || return 1
+      seq=$(awk -F '\t' -v id="$id" '$1 "" == id "" { print $2; exit }' "$inbox/.sequence-seed") || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  seq=$((${seq:-0} + 1))
+  while [ -e "$inbox/$id.$seq.result" ] || [ -L "$inbox/$id.$seq.result" ] \
+    || [ -e "$inbox/$id.$seq.handled" ] || [ -L "$inbox/$id.$seq.handled" ]; do
+    seq=$((seq + 1))
+  done
+  printf '%s\n' "$seq"
+}
+
+# fm_procevent_prune_source_locked <inbox> <source-id> <sequence>...
+# Delete these handled results of one source and print how many went. The caller
+# holds the source lock, which excludes every writer of a handled marker, and
+# passes the numbers in ascending order. Each result goes first and its handled
+# marker last, so a stop at any point leaves something a later pass finishes and
+# never a result that looks unhandled.
+fm_procevent_prune_source_locked() {
+  local inbox=$1 id=$2 next high
+  shift 2
+  if ! fm_procevent_high_water_load "$inbox" "$id" >/dev/null; then
+    [ ! -e "$(fm_procevent_claim_path "$id")" ] && [ ! -L "$(fm_procevent_claim_path "$id")" ] || return 1
+  fi
+  next=$(fm_procevent_next_sequence "$inbox" "$id") || return 1
+  high=$((next - 1))
+  [ "$high" -ge "${!#}" ] || high=${!#}
+  fm_procevent_high_water_raise "$inbox" "$id" "$high" || return 1
+  printf '%s\n' "$@" | perl -MErrno -e '
+    use strict;
+    use warnings;
+    my ($inbox, $id, $retention) = @ARGV;
+    my $pruned = 0;
+    SEQUENCE: while (defined(my $sequence = <STDIN>)) {
+      chomp $sequence;
+      my $base = "$inbox/$id.$sequence";
+      my @marker = lstat("$base.handled");
+      next unless @marker && -f _ && time - $marker[9] >= $retention;
+      next if lstat("$base.result") && !-f _;
+      for my $suffix (qw(result adapter owner-task extension host-error handled)) {
+        unlink("$base.$suffix") or $!{ENOENT} or next SEQUENCE;
+      }
+      $pruned++;
+    }
+    print "$pruned\n";
+  ' "$inbox" "$id" "$FM_PROCEVENT_HANDLED_RETENTION_SECONDS"
+}
+
+# fm_procevent_prune_handled <state>
+# Delete one bounded batch of results handled longer ago than the retention, and
+# print how many went. Whatever is left waits for the next pass, as does a
+# source whose lock is busy or whose runner may predate high-water marks.
+fm_procevent_prune_handled() {
+  local state=$1 inbox id sequences pruned total=0
+  inbox=$(fm_procevent_inbox_dir "$state")
+  if [ ! -d "$inbox" ] || [ -L "$inbox" ]; then
+    printf '0\n'
+    return 0
+  fi
+  while IFS=$'\t' read -r id sequences; do
+    fm_procevent_source_lock_try_acquire "$id" || continue
+    # shellcheck disable=SC2086 # One word per validated decimal sequence.
+    if pruned=$(fm_procevent_prune_source_locked "$inbox" "$id" $sequences); then
+      total=$((total + pruned))
+    fi
+    fm_procevent_source_lock_release "$id"
+  done < <(perl -e '
+    use strict;
+    use warnings;
+    my ($inbox, $claims, $retention, $results_left, $sources_left) = @ARGV;
+    my %handled;
+    opendir(my $dir, $inbox) or exit 1;
+    while (defined(my $name = readdir($dir))) {
+      $name =~ /\A([A-Za-z0-9_-][A-Za-z0-9._-]{0,63})\.(0|[1-9][0-9]{0,14})\.handled\z/ or next;
+      push @{$handled{$1}}, $2;
+    }
+    for my $id (sort { @{$handled{$b}} <=> @{$handled{$a}} || $a cmp $b } keys %handled) {
+      last unless $results_left && $sources_left;
+      next unless -e "$inbox/.$id.high-water" || !lstat("$claims/$id.claim");
+      my @batch;
+      for my $sequence (sort { $a <=> $b } @{$handled{$id}}) {
+        last unless @batch < $results_left;
+        my @marker = lstat("$inbox/$id.$sequence.handled");
+        push @batch, $sequence if @marker && -f _ && time - $marker[9] >= $retention;
+      }
+      next unless @batch;
+      $results_left -= @batch;
+      $sources_left--;
+      print "$id\t@batch\n";
+    }
+  ' "$inbox" "$(fm_procevent_claim_root)" "$FM_PROCEVENT_HANDLED_RETENTION_SECONDS" \
+    "$FM_PROCEVENT_PRUNE_RESULTS_PER_PASS" "$FM_PROCEVENT_PRUNE_SOURCES_PER_PASS")
+  printf '%s\n' "$total"
+}
+
 # fm_procevent_capture <state> <source-id> <adapter> <output-file> [<task-id>]
 #   [<extension-id> <extension-version> <capability-version> <package-digest> <binding-digest>]
 # Atomically store the completed output at 0600 and print its durable path. The
@@ -1128,8 +1340,7 @@ fm_procevent_capture() {
     inbox=$(fm_procevent_inbox_dir "$state")
     (umask 077; mkdir -p "$inbox") || return 1
   fi
-  seq=1
-  while [ -e "$inbox/$id.$seq.result" ]; do seq=$((seq + 1)); done
+  seq=$(fm_procevent_next_sequence "$inbox" "$id") || return 1
   dest="$inbox/$id.$seq.result"
   adapter_dest="$inbox/$id.$seq.adapter"
   if [ "$#" -eq 5 ]; then
@@ -1196,6 +1407,9 @@ fm_procevent_capture() {
     [ -z "$extension_dest" ] || rm -f -- "$extension_dest"
     return 1
   fi
+  # The committed file already holds this number, so a failure to raise the mark
+  # loses nothing and must not report the capture itself as failed.
+  fm_procevent_high_water_raise "$inbox" "$id" "$seq" || :
   if [ "$#" -eq 9 ]; then
     printf '%s\n' "$FM_PROCEVENT_CAPTURE_ABSOLUTE_INBOX/$id.$seq.result"
   else
@@ -1222,17 +1436,28 @@ fm_procevent_result_owner_task() {  # <result-path>
 # it; this is what makes a restart between publication and handling recover
 # instead of silently losing the result.
 fm_procevent_pending() {
-  local state=$1 inbox result base seq
+  local state=$1 inbox
   inbox=$(fm_procevent_inbox_dir "$state")
   [ -d "$inbox" ] || return 0
-  for result in "$inbox"/*.result; do
-    [ -f "$result" ] && [ ! -L "$result" ] || continue
-    [ -e "${result%.result}.handled" ] && continue
-    base=${result%.result}
-    seq=${base##*.}
-    case "$seq" in ''|*[!0-9]*) continue ;; esac
-    printf '%s\t%s\n' "$seq" "$result"
-  done | sort -n -k1,1 -k2,2 | cut -f2-
+  # One directory read, then a stat only where a name alone cannot decide. The
+  # marker is checked before the result because pruning removes them in the
+  # opposite order, so a result pruned meanwhile is never reported unhandled.
+  perl -e '
+    use strict;
+    use warnings;
+    my ($inbox) = @ARGV;
+    my (@results, %handled);
+    opendir(my $dir, $inbox) or exit 1;
+    while (defined(my $name = readdir($dir))) {
+      $name =~ /\A([^.].*)\.([0-9]+)\.(result|handled)\z/s or next;
+      if ($3 eq "handled") { $handled{"$1.$2"} = 1 } else { push @results, [$2, "$1.$2"] }
+    }
+    for my $result (@results) {
+      my ($sequence, $base) = @$result;
+      next if $handled{$base} && -e "$inbox/$base.handled";
+      print "$sequence\t$inbox/$base.result\n" if lstat("$inbox/$base.result") && -f _;
+    }
+  ' "$inbox" | sort -n -k1,1 -k2,2 | cut -f2-
 }
 
 # fm_procevent_event_line <adapter> <source-id> <sequence>
@@ -1271,10 +1496,10 @@ fm_procevent_is_handled() {
 # that effect at most once per generation. This is the only terminal state:
 # announcing a result never blocks it from being re-announced, only this does.
 # 0 = newly recorded (first-ever handling for this generation, safe to perform
-# a paired effect that has not yet run), 1 = already recorded (repeat call; do
-# not repeat a paired effect), 2 = error.
+# a paired effect that has not yet run), 1 = already recorded, including for a
+# result since pruned (repeat call; do not repeat a paired effect), 2 = error.
 fm_procevent_mark_handled() {
-  local state=$1 id=$2 seq=$3 inbox result adapter_file marker tmp
+  local state=$1 id=$2 seq=$3 inbox result adapter_file marker tmp high_water
   fm_procevent_source_id_valid "$id" || return 2
   case "$seq" in ''|*[!0-9]*) return 2 ;; esac
   if [ "${FM_PROCEVENT_CAPTURE_PINNED_INBOX:-}" = 1 ]; then
@@ -1284,6 +1509,13 @@ fm_procevent_mark_handled() {
   fi
   result="$inbox/$id.$seq.result"
   adapter_file="$inbox/$id.$seq.adapter"
+  # A number at or below the mark with no result left was pruned, which only a
+  # handled result ever is.
+  if [ ! -e "$result" ] && [ ! -L "$result" ] && [ "${#seq}" -le 15 ] && [ "$seq" -ge 1 ] \
+    && high_water=$(fm_procevent_high_water_load "$inbox" "$id") \
+    && [ "$seq" -le "$high_water" ]; then
+    return 1
+  fi
   [ -f "$result" ] && [ ! -L "$result" ] || return 2
   [ -f "$adapter_file" ] && [ ! -L "$adapter_file" ] || return 2
   marker=$(fm_procevent_handled_marker "$state" "$id" "$seq")

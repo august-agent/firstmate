@@ -616,6 +616,8 @@ cmd_retire() {
     for result in "$(fm_procevent_inbox_dir "$STATE")/$sid".*.result; do
       [ -e "$result" ] && captured=1
     done
+    # An outcome that was handled and since pruned leaves only its number.
+    fm_procevent_high_water_load "$(fm_procevent_inbox_dir "$STATE")" "$sid" >/dev/null && captured=1
     if [ "$captured" -eq 0 ]; then
       printf 'warning: the action had fired but no outcome was captured; verify its effect manually\n' >&2
     fi
