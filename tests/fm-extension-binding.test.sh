@@ -1385,8 +1385,21 @@ for identical_leftover in "$H_IDENTICAL/state/procevent-inbox/"identical-source.
 done
 FM_HOME="$H_IDENTICAL" "$PROCEVENT" start identical-source > "$TMP_ROOT/identical-after-prune.out" \
   || fail "a start after pruning failed"
-assert_present "$H_IDENTICAL/state/procevent-inbox/identical-source.5.result" "an external result reused a pruned number"
-pass "external results are pruned with their sidecars and their numbers are never reused"
+# The reconcile above also restarts the source, so its listener may be the one
+# that captures, some time after this start found the source already owned.
+for _ in $(seq 1 600); do
+  first_result "$H_IDENTICAL" identical-source >/dev/null && break
+  sleep 0.05
+done
+identical_files=$(ls -A "$H_IDENTICAL/state/procevent-inbox")
+for identical_leftover in "$H_IDENTICAL/state/procevent-inbox/"identical-source.[1-4].*; do
+  [ ! -e "$identical_leftover" ] || fail "an external result reused a pruned number; inbox: $identical_files"
+done
+assert_present "$H_IDENTICAL/state/procevent-inbox/identical-source.5.result" \
+  "a host failure that came back after its handled evidence was pruned was not reported; inbox: $identical_files"
+assert_absent "$H_IDENTICAL/state/procevent-inbox/identical-source.5.handled" \
+  "a host failure that came back after pruning inherited acknowledgement"
+pass "external results are pruned with their sidecars, and the same failure coming back is reported under a new number"
 fi
 
 # --- registration, invocation, unhandled capture, and binding retirement -----
