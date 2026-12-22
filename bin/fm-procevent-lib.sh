@@ -1232,11 +1232,14 @@ fm_procevent_prune_source_locked() {
   high=$((next - 1))
   [ "$high" -ge "${!#}" ] || high=${!#}
   fm_procevent_high_water_raise "$inbox" "$id" "$high" || return 1
-  printf '%s\n' "$@" | perl -MErrno -e '
+  printf '%s\n' "$@" | perl -MErrno -MFcntl=:DEFAULT -MIO::Handle -e '
     use strict;
     use warnings;
     my ($inbox, $id, $retention) = @ARGV;
     my $pruned = 0;
+    # Commit the raised mark to disk before the files it replaces go. Best
+    # effort, because not every platform can sync a directory.
+    if (sysopen(my $dir, $inbox, O_RDONLY)) { $dir->sync }
     SEQUENCE: while (defined(my $sequence = <STDIN>)) {
       chomp $sequence;
       my $base = "$inbox/$id.$sequence";

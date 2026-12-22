@@ -109,7 +109,24 @@ cp "$TMP_ROOT/mark-1" "$mark"
 cp "$TMP_ROOT/mark-1" "$mark"
 handle_and_age "$H" cut-src 1 2 3
 pe "$H" retire cut-src >/dev/null
-[ "$(pruned "$H")" = 3 ] || fail "results above a lagging mark were not pruned"
+# Every step of the prune is a point it could stop at, so after each one a
+# number with no file left must already be covered by the mark.
+STEPS="$TMP_ROOT/steps"; mkdir -p "$STEPS"
+cat > "$STEPS/perl" <<STEP
+#!/usr/bin/env bash
+"$(command -v perl)" "\$@"
+rc=\$?
+for n in 1 2 3; do
+  set -- "$(inbox "$H")/cut-src.\$n".*
+  [ -e "\$1" ] || [ "\$(cat "$mark")" -ge "\$n" ] || echo "\$n" >> "$STEPS/uncovered"
+done
+echo step >> "$STEPS/count"
+exit "\$rc"
+STEP
+chmod +x "$STEPS/perl"
+[ "$(PATH="$STEPS:$PATH" pruned "$H")" = 3 ] || fail "results above a lagging mark were not pruned"
+[ -s "$STEPS/count" ] || fail "no step of the prune was observed"
+assert_absent "$STEPS/uncovered" "a number lost its files before the mark covered it"
 pe "$H" register plain cut-src -- printf 'payload\n' >/dev/null
 [ "$(capture "$H" cut-src)" = 4 ] || fail "pruning above a lagging mark let a number be reused"
 pass "a stop between committing a result and raising the mark never reuses a number"
@@ -177,6 +194,7 @@ pass "a source is pruned only once no runner can be counting from 1"
 # --- unreadable numbering stops the source before it is polled -----------------
 H="$TMP_ROOT/unreadable"
 polled="$TMP_ROOT/unreadable-polled"
+# shellcheck disable=SC2016 # Expanded by the source command, not here.
 new_home "$H" bad-src bash -c 'echo polled > "$1"; echo payload' _ "$polled"
 legacy_result "$H" bad-src 1 handled
 printf 'not a number\n' > "$(inbox "$H")/.bad-src.high-water"
@@ -216,15 +234,18 @@ perl -e '
 ' "$(inbox "$H")/big-src" 113600 "$OLD" || fail "cannot build the large inbox"
 large_files() { perl -e 'opendir(my $d, shift) or die; print scalar(grep { !/^\./ } readdir $d), "\n"' "$(inbox "$H")"; }
 [ "$(large_files)" = 340799 ] || fail "the large inbox was not built as intended"
+# Timed from the untouched inbox, so numbering it for the first time counts too.
+SECONDS=0
 [ "$(capture "$H" big-src)" = 113601 ] || fail "a large existing inbox was misnumbered"
+elapsed=$SECONDS
 pe "$H" retire big-src >/dev/null
 before=$(large_files)
 SECONDS=0
 count=$(pruned "$H")
-elapsed=$SECONDS
+elapsed=$((elapsed + SECONDS))
 [ "$count" = 2000 ] || fail "the first pass over a large inbox pruned $count results, not one batch of 2000"
 [ "$((before - $(large_files)))" = 6000 ] || fail "one batch of results did not remove exactly its own files"
-[ "$elapsed" -le 60 ] || fail "the first pass over a large inbox took ${elapsed}s"
+[ "$elapsed" -le 60 ] || fail "the first capture and pass over a large inbox took ${elapsed}s"
 [ "$(pruned "$H")" = 2000 ] || fail "a second pass did not take the next batch"
 [ "$(pending "$H" | head -1)" = "$(inbox "$H")/big-src.500.result" ] || fail "the unhandled result in the pruned range was lost"
 pass "a first pass over about 340,000 files prunes one bounded batch"
