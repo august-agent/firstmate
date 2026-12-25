@@ -737,6 +737,125 @@ test_real_host_auto_smoke() {
   pass "auto mode runs against this real host"
 }
 
+test_read_only_scouts_auto_mode() {
+  local home fakebin p out rc i
+  home=$(make_home ro-auto)
+  p="$TMP_ROOT/p-ro-auto"
+  fakebin=$(make_probes "$p")
+  printf 'auto\nadmit-spawns\nmax-lanes 1\nmin-avail-gb 4\nmin-disk-gb 1\n' > "$home/config/lane-capacity"
+  write_lane "$home" ship-0 "$home/wt-ship-0"
+
+  # High CPU load closes the cpu gate and publishes free_lanes=0.
+  set_v "$p" load1 9.50
+  set_v "$p" load5 8.50
+  run_cap "$home" "$fakebin" --publish >/dev/null
+  assert_equals '["closed",0,false]' "$(jq -c '[(.gates[] | select(.name == "cpu") | .state), .verdict.free_lanes, .verdict.admit]' "$home/state/lane-capacity.json")" \
+    "high load must close the cpu gate"
+
+  # Ordinary spawn gate is refused (cpu gate closed).
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+  expect_code 75 "$rc" "ordinary --spawn-gate must refuse when cpu gate is closed: $out"
+  assert_contains "$out" 'cpu:' "ordinary refusal must name cpu"
+
+  # Read-only scout passes at high CPU load even with max-lanes 1 full and published free_lanes=0.
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 0 "$rc" "read-only scout must pass auto --spawn-gate when only cpu/ceiling block: $out"
+
+  # Default cap of 4: 4 settled live read-only scouts refuse the 5th.
+  local old_gen
+  old_gen="s$(( $(date +%s) - 3600 )).1.1"
+  i=0
+  while [ "$i" -lt 4 ]; do
+    fm_write_meta "$home/state/ro-$i.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
+    i=$((i + 1))
+  done
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "5th read-only scout must be refused in auto mode: $out"
+  assert_contains "$out" 'read-only-scouts: 4 of 4 read-only scouts' "5th refusal must name read-only-scouts cap"
+
+  # Read-only scouts do not count toward max-lanes ceiling or ordinary lane count, and appear in the report.
+  set_v "$p" load1 1.00
+  set_v "$p" load5 1.00
+  rm -f "$home/state/lane-capacity.json" "$home/state/ship-0.meta"
+  out=$(run_cap "$home" "$fakebin")
+  assert_contains "$(printf '%s\n' "$out" | head -1)" 'free_lanes=1 reason=ok lanes=0 target=1 ' \
+    "4 read-only scouts must not count against auto max-lanes 1"
+  assert_contains "$(printf '%s\n' "$out" | head -1)" 'read_only_scouts=4 read_only_target=4' \
+    "auto report line must include read_only_scouts"
+  assert_contains "$out" 'Read-only scouts: 4 of 4 target (hold no ordinary lane): ro-0, ro-1, ro-2, ro-3.' \
+    "auto report summary must list read-only scouts"
+  assert_equals '[0,0,4,4]' "$(json "$home" "$fakebin" '[.lanes.count, .budget.machine_lanes, .read_only_scouts.count, .read_only_scouts.target]')" \
+    "auto json must exclude read-only scouts from machine_lanes and publish read_only_scouts"
+
+  # Young read-only scouts still reserve startup memory (for consecutive read-only
+  # admissions and subsequent ordinary admissions), without charging CPU budget.
+  rm -f "$home/state/ro-"*.meta
+  printf 'auto\nadmit-spawns\nmin-avail-gb 5\nmin-disk-gb 1\n' > "$home/config/lane-capacity"
+  set_v "$p" load1 9.50
+  set_v "$p" load5 8.50
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 0 "$rc" "1st read-only scout must pass when memory fits exactly 1 lane (8 GB avail, 5 GB kept): $out"
+  fm_write_meta "$home/state/ro-young.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=s$(date +%s).1.1"
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "2nd consecutive read-only scout must be refused by startup memory reservation: $out"
+  assert_contains "$out" 'memory: 8 GB available, 5 GB kept, 1 starting, a lane needs 2 GB' \
+    "consecutive read-only refusal must count the young read-only scout in memory"
+  set_v "$p" load1 1.00
+  set_v "$p" load5 1.00
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+  expect_code 75 "$rc" "ordinary spawn must also see the young read-only scout startup memory reservation: $out"
+  assert_contains "$out" 'memory: 8 GB available, 5 GB kept, 1 starting, a lane needs 2 GB' \
+    "ordinary refusal must count the young read-only scout in memory"
+  assert_equals '[1,0,5]' "$(json "$home" "$fakebin" '[.budget.young, .budget.by.memory, .budget.by.cpu]')" \
+    "young read-only scout must reserve memory (0 open) without consuming cpu budget (still 5 open)"
+  rm -f "$home/state/ro-young.meta"
+
+  # Custom read-only-scouts cap in auto mode.
+  fm_write_meta "$home/state/ro-0.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
+  fm_write_meta "$home/state/ro-1.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
+  printf 'auto\nadmit-spawns\nread-only-scouts 2\nmin-avail-gb 4\nmin-disk-gb 1\n' > "$home/config/lane-capacity"
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "auto read-only-scouts 2 must refuse a 3rd: $out"
+  assert_contains "$out" 'read-only-scouts: 2 of 2 read-only scouts' "auto custom cap refusal must name the cap"
+
+  # Low memory, memory-pressure, low disk, and battery still refuse read-only scouts in auto mode.
+  rm -f "$home/state/ro-"*.meta
+  set_v "$p" load1 9.50
+  set_v "$p" load5 8.50
+  set_v "$p" memlevel 20
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "low memory must refuse read-only scout in auto mode: $out"
+  assert_contains "$out" 'memory:' "auto low memory refusal must name memory"
+  set_v "$p" memlevel 50
+  set_v "$p" vmpress 2
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "memory-pressure gate must refuse read-only scout in auto mode: $out"
+  assert_contains "$out" 'memory-pressure:' "auto memory-pressure refusal must name memory-pressure"
+  set_v "$p" vmpress 1
+  set_v "$p" disk_kb 1048576
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "low disk must refuse read-only scout in auto mode: $out"
+  assert_contains "$out" 'disk:' "auto low disk refusal must name disk"
+  set_v "$p" disk_kb 104857600
+  set_v "$p" power 'Battery Power'
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "battery gate must refuse read-only scout in auto mode: $out"
+  assert_contains "$out" 'battery:' "auto battery refusal must name battery"
+
+  pass "auto mode: read-only scouts skip only cpu (and ordinary ceiling/damping), obey read-only-scouts cap, still refuse memory/pressure/disk/battery, and do not count toward max-lanes"
+}
+
 test_fixed_mode_is_unchanged
 test_budget_binds_the_scarcest_resource
 test_ceiling_and_young_lanes
@@ -754,6 +873,7 @@ test_admission_honours_the_damped_budget
 test_admission_skips_unused_probes
 test_spawn_gate_is_opt_in
 test_auto_config_validation
+test_read_only_scouts_auto_mode
 test_real_host_auto_smoke
 
 echo '# all fm-capacity-auto tests passed'

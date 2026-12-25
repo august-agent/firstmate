@@ -2,7 +2,9 @@
 # Promote a scout task to a ship task in place: the crewmate keeps its window,
 # worktree, and loaded context; only the contract changes. Flips kind= to ship in
 # state/<task-id>.meta so fm-teardown.sh applies the full ship-task teardown protection
-# again. Promotion also writes the crewmate's ship instructions to
+# again. Read-only scouts (read_only=1 in state/<task-id>.meta) are refused so a
+# task admitted under the read-only CPU exemption cannot become a building ship
+# without ordinary admission; spawn a fresh ship task instead. Promotion also writes the crewmate's ship instructions to
 # data/<task-id>/ship-instructions.md, appends that same superseding contract to
 # data/<task-id>/brief.md for future relaunches, and prints the fm-send.sh command
 # that delivers it to the current worker. Those instructions carry the
@@ -235,6 +237,10 @@ if ! fm_backlog_record_present "$META" "task record" "$STATE"; then
   exit 1
 fi
 grep -qx 'kind=scout' "$META" || { echo "error: task $ID is not a scout task (kind=scout not in meta)" >&2; exit 1; }
+if grep -qx 'read_only=1' "$META"; then
+  echo "error: task $ID is a read-only scout (read_only=1 in meta) and cannot be promoted in place; read-only scouts bypass CPU capacity admission and must not become building ships - spawn a fresh ship task instead" >&2
+  exit 1
+fi
 
 # Unlike the mode and yolo above, the forge is not a per-task decision: it is the
 # captain's project binding, so promotion takes it from the registry rather than
