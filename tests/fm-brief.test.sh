@@ -1884,6 +1884,46 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   pass "fm-brief.sh: every crewmate scaffold forbids administering the shared worktree pool"
 }
 
+test_scout_read_only_contract() {
+  local home out rc brief
+  home="$TMP_ROOT/scout-readonly-home"
+  mkdir -p "$home/data"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" ro-scout alpha --scout --read-only 2>&1); rc=$?
+  expect_code 0 "$rc" "read-only scout scaffold must succeed (got: $out)"
+  assert_contains "$out" "(read-only scout; replace {TASK} and {FIRSTMATE_SPEC})" \
+    "read-only scout scaffold must announce read-only scout"
+  brief="$home/data/ro-scout/brief.md"
+  assert_grep "READ-ONLY SCOUT" "$brief" "read-only scout brief must declare READ-ONLY SCOUT"
+  assert_grep "no builds, no tests, no compile" "$brief" \
+    "read-only scout brief must forbid builds, tests, and compile"
+  assert_no_grep "install, run, edit, and make scratch commits freely" "$brief" \
+    "read-only scout brief must not invite installs, runs, or edits"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" normal-scout alpha --scout 2>&1); rc=$?
+  expect_code 0 "$rc" "ordinary scout scaffold must still succeed (got: $out)"
+  assert_contains "$out" "(scout; replace {TASK} and {FIRSTMATE_SPEC})" \
+    "ordinary scout scaffold output must stay unchanged"
+  assert_grep "install, run, edit, and make scratch commits freely" "$home/data/normal-scout/brief.md" \
+    "ordinary scout brief must stay unchanged"
+  assert_no_grep "READ-ONLY SCOUT" "$home/data/normal-scout/brief.md" \
+    "ordinary scout brief must not carry the read-only scout header"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" bad-ship alpha --mode direct-PR --read-only 2>&1); rc=$?
+  expect_code 1 "$rc" "ship brief with --read-only must refuse (got: $out)"
+  assert_contains "$out" "--read-only applies only to --scout" \
+    "ship --read-only refusal must explain why"
+  assert_absent "$home/data/bad-ship" "refused ship --read-only scaffold must write nothing"
+
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" bad-mate --secondmate alpha --read-only 2>&1); rc=$?
+  expect_code 1 "$rc" "secondmate charter with --read-only must refuse (got: $out)"
+  assert_contains "$out" "--read-only applies only to --scout" \
+    "secondmate --read-only refusal must explain why"
+  assert_absent "$home/data/bad-mate" "refused secondmate --read-only scaffold must write nothing"
+
+  pass "fm-brief.sh: --scout --read-only writes the no-build/no-test/no-compile contract and refuses ship/secondmate"
+}
+
 test_script_parses
 test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
@@ -1931,3 +1971,4 @@ test_crewmate_scaffolds_open_with_status_then_work
 test_status_first_opening_is_off_by_default
 test_repository_positional_is_scout_optional_and_ship_required
 test_missing_task_id_is_refused
+test_scout_read_only_contract

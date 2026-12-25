@@ -1097,6 +1097,7 @@ The optional local, gitignored `config/lane-capacity` file says how many ship an
 `bin/fm-capacity.sh` reads it to report how many lanes are open for queued work, alongside running lanes, 1-minute load against logical cores, free memory, and free disk.
 With the file absent nothing changes: the report prints counts and host figures only, never invents a target, never advises holding dispatch, and nothing is published; a malformed value is reported as invalid rather than guessed.
 Persistent secondmates hold no lane, and neither does a lane only waiting on its PR (its record has a `pr=` line: in review or a merge queue): against a fixed cap only lanes still building count, and the report says how many of its lanes only wait on their PR.
+Read-only scouts (`bin/fm-brief.sh --scout --read-only` and `bin/fm-spawn.sh --scout --read-only`, recorded with `read_only=1` in `state/<id>.meta`) run no builds, no tests, and no compiles, so they do not count toward the ordinary lane cap (fixed cap or auto `max-lanes` ceiling) and are listed separately in the capacity report.
 The file is a per-machine choice and is not inherited by secondmate homes, so each home owns its own numbers.
 
 The first non-comment line is the cap, one non-negative integer, so a file holding only that integer keeps its earlier meaning, or the word `auto` for a measured budget instead of a fixed cap (below).
@@ -1111,6 +1112,7 @@ reserve-flag /var/run/fm-reserved.flag host reserved by the captain   # repeatab
 captain-idle 300       # opt-in, macOS: the captain counts as present when input was idle under 300 s
 quota-provider claude  # opt-in: publish that provider's quota runway
 max-load1 20           # keep a raw 1-minute load rule while beats replace it
+read-only-scouts 4     # separate cap for --scout --read-only lanes (default 4); valid in fixed and auto modes
 admit-spawns           # opt-in: bin/fm-spawn.sh defers a fresh ship or scout this verdict does not admit
 ```
 
@@ -1149,6 +1151,8 @@ While the file exists, the watcher runs `bin/fm-capacity.sh --publish` detached 
 Publishing is best-effort and never changes what the watcher does.
 `bin/fm-capacity.sh --admit` checks the same verdict: it exits 0 when the verdict admits or the file is absent, and reports the reasons on stderr with exit 75 when it does not.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
+For a `--scout --read-only` spawn, `bin/fm-spawn.sh` passes `--read-only` to `--spawn-gate`: the gate skips only the `cpu` verdict and checks live read-only scouts against `read-only-scouts` (default 4), while memory, disk, and every other limit and gate still refuse.
+Ship tasks and ordinary scouts never qualify for `--read-only`.
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 
 ## Correlated reply child state (config/reply-child-state)

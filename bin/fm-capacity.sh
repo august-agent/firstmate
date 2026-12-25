@@ -6,8 +6,10 @@
 #   fm-capacity.sh            the report: one key=value line, then a human summary
 #   fm-capacity.sh --json     the fm-lane-capacity.v1 document on stdout
 #   fm-capacity.sh --publish  write that document to state/lane-capacity.json
-#   fm-capacity.sh --admit    this home's own admission verdict as an exit status
-#   fm-capacity.sh --spawn-gate  --admit, but only when config/lane-capacity
+#   fm-capacity.sh --admit [--read-only]
+#                             this home's own admission verdict as an exit status
+#   fm-capacity.sh --spawn-gate [--read-only]
+#                             --admit, but only when config/lane-capacity
 #                             declares admit-spawns (bin/fm-spawn.sh's check)
 #   fm-capacity.sh --spawn-gate-enabled  exit 0 when --spawn-gate would judge
 #                             a spawn, 1 when it would admit unconditionally
@@ -30,8 +32,13 @@
 # (one physical line). A short human summary follows it. load1, cores,
 # mem_free_pct and disk_free_mb are always this host's own probes.
 #
-# lanes counts task metadata records whose kind is not secondmate (ship and
-# scout work, including records not yet reconciled after an endpoint died).
+# lanes counts ordinary task metadata records (ship and ordinary scout work,
+# including records not yet reconciled after an endpoint died).
+# Read-only scouts (kind=scout with read_only=1 in state/<id>.meta) do not
+# count toward ordinary lanes (fixed cap or auto max-lanes / young / damped /
+# footprint learning); when any are live or read-only-scouts is configured,
+# they are listed separately in the report (and in --json under
+# read_only_scouts {count, target, ids}).
 # secondmates counts persistent secondmates separately; they hold no lane.
 #
 # target is the cap from config/lane-capacity. Absent means no target, so
@@ -118,7 +125,13 @@
 # best-effort: every failure goes to stderr and it exits 0.
 #
 # --admit exits 0 when config/lane-capacity is absent or the verdict admits,
-# and 75 with one `deferred:` line on stderr when it does not. --spawn-gate
+# and 75 with one `deferred:` line on stderr when it does not. With --read-only
+# (for bin/fm-spawn.sh --scout --read-only), it skips only the cpu verdict (the
+# probe cpu constraint in fixed mode; the cpu gate and cpu budget, plus the
+# ordinary lane cap and ordinary damping, in auto mode), keeps memory, disk,
+# pressure, load, reserve, battery, and every other auto gate enforced, and
+# counts live read-only scouts against the separate read-only-scouts cap from
+# config/lane-capacity (default 4). --spawn-gate
 # exits 0 at once unless the file declares admit-spawns (a malformed file exits
 # 1 only when one of its lines names admit-spawns, and a file that exists but
 # cannot be read exits 1, since nothing proves it does not), and is otherwise
@@ -248,22 +261,37 @@ PROC_ROOT=${FM_PROC_ROOT_OVERRIDE:-/proc}
 MEM_FREE_MIN_PCT=10
 DISK_FREE_MIN_MB=5120
 LANE_FOOTPRINT_GB=1
+READ_ONLY_SCOUTS_DEFAULT=4
 QUOTA_TIMEOUT=5
 BOOTS_KEPT=10
 GATE_REOPEN_SAMPLES=3
 
-mode=report
-case "${1:-}" in
-  -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-  "") ;;
-  --json) mode=json ;;
-  --publish) mode=publish ;;
-  --admit) mode=admit ;;
-  --spawn-gate) mode=spawn_gate ;;
-  --spawn-gate-enabled) mode=spawn_gate_enabled ;;
-  *) echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--help]" >&2; exit 2 ;;
-esac
-[ "$#" -le 1 ] || { echo "usage: fm-capacity.sh [--json|--publish|--admit|--spawn-gate|--spawn-gate-enabled|--help]" >&2; exit 2; }
+usage_err() {
+  echo "usage: fm-capacity.sh [--json|--publish|--admit [--read-only]|--spawn-gate [--read-only]|--spawn-gate-enabled|--help]" >&2
+  exit 2
+}
+
+mode=
+read_only=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    --json) [ -z "$mode" ] || usage_err; mode=json ;;
+    --publish) [ -z "$mode" ] || usage_err; mode=publish ;;
+    --admit) [ -z "$mode" ] || usage_err; mode=admit ;;
+    --spawn-gate) [ -z "$mode" ] || usage_err; mode=spawn_gate ;;
+    --spawn-gate-enabled) [ -z "$mode" ] || usage_err; mode=spawn_gate_enabled ;;
+    --read-only) [ "$read_only" -eq 0 ] || usage_err; read_only=1 ;;
+    *) usage_err ;;
+  esac
+done
+[ -n "$mode" ] || mode=report
+if [ "$read_only" -eq 1 ]; then
+  case "$mode" in
+    admit|spawn_gate) ;;
+    *) usage_err ;;
+  esac
+fi
 
 is_uint() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
@@ -308,11 +336,17 @@ fi
 lanes=0
 secondmates=0
 pr_ready=0
+read_only_scouts=0
 lane_ids=
+read_only_scout_ids=
 for meta in "$STATE"/*.meta; do
   [ -f "$meta" ] || continue
   if grep -qx 'kind=secondmate' "$meta" 2>/dev/null; then
     secondmates=$((secondmates + 1))
+  elif grep -qx 'kind=scout' "$meta" 2>/dev/null && grep -qx 'read_only=1' "$meta" 2>/dev/null; then
+    read_only_scouts=$((read_only_scouts + 1))
+    read_only_scout_ids="$read_only_scout_ids$(basename "$meta" .meta)
+"
   else
     lanes=$((lanes + 1))
     lane_ids="$lane_ids$(basename "$meta" .meta)
@@ -330,6 +364,8 @@ min_disk_gb=
 max_load1=
 max_lanes=
 min_gpu_free_gb=
+read_only_scouts_cap=$READ_ONLY_SCOUTS_DEFAULT
+read_only_scouts_cap_set=0
 admit_spawns=0
 captain_idle=
 quota_provider=
@@ -369,7 +405,7 @@ parse_lane_config() {
     [ "$key" = "$line" ] || rest=$(printf '%s' "${line#* }" | sed 's/^ *//')
     value=${rest%% *}
     case "$key" in
-      min-avail-gb|min-disk-gb|max-load1|captain-idle|quota-provider|pressure-file|reserve-flag) ;;
+      min-avail-gb|min-disk-gb|max-load1|captain-idle|quota-provider|pressure-file|reserve-flag|read-only-scouts) ;;
       admit-spawns) ;;
       max-lanes|min-gpu-free-gb)
         [ "$cap_mode" = auto ] || { config_error "$lineno" "$key needs auto on the first line"; return 1; }
@@ -401,6 +437,11 @@ parse_lane_config() {
         is_uint "$value" && [ "${#value}" -le 9 ] || { config_error "$lineno" "max-lanes needs one non-negative integer"; return 1; }
         max_lanes=$((10#$value))
         target=$max_lanes
+        ;;
+      read-only-scouts)
+        is_uint "$value" && [ "${#value}" -le 9 ] || { config_error "$lineno" "read-only-scouts needs one non-negative integer"; return 1; }
+        read_only_scouts_cap=$((10#$value))
+        read_only_scouts_cap_set=1
         ;;
       admit-spawns) admit_spawns=1 ;;
       captain-idle)
@@ -435,6 +476,7 @@ if [ -e "$LANE_CONFIG" ]; then
     target=invalid
     min_avail_gb='' min_disk_gb='' max_load1='' captain_idle='' quota_provider='' pressure_files='' reserve_flags=''
     cap_mode=fixed max_lanes='' min_gpu_free_gb=''
+    read_only_scouts_cap=$READ_ONLY_SCOUTS_DEFAULT read_only_scouts_cap_set=0
   fi
 fi
 # --spawn-gate is --admit for bin/fm-spawn.sh, and only when the file opts in;
@@ -662,7 +704,7 @@ tsv_field() { printf '%s' "$1" | tr '\t\n\r' '   '; }
 
 # auto_lane_rows <home-index> <state-dir>: one lane-table row per task record.
 auto_lane_rows() {
-  local idx=$1 dir=$2 meta id wt harness kind pr spawn line verb at until sf
+  local idx=$1 dir=$2 meta id wt harness kind pr ro spawn line verb at until sf
   for meta in "$dir"/*.meta; do
     [ -f "$meta" ] || continue
     grep -qx 'kind=secondmate' "$meta" 2>/dev/null && continue
@@ -672,6 +714,8 @@ auto_lane_rows() {
     kind=$(sed -n 's/^kind=//p' "$meta" 2>/dev/null | head -1)
     pr=0
     grep -q '^pr=..*' "$meta" 2>/dev/null && pr=1
+    ro=0
+    [ "$kind" = scout ] && grep -qx 'read_only=1' "$meta" 2>/dev/null && ro=1
     spawn=$(sed -n 's/^spawn_gen=s\([0-9][0-9]*\)\..*/\1/p' "$meta" 2>/dev/null | head -1)
     is_uint "$spawn" || spawn=$(file_mtime "$meta") || spawn=
     verb='' at='' until=''
@@ -685,8 +729,8 @@ auto_lane_rows() {
         until=$(status_paused_until "$line" 2>/dev/null) || until=
       fi
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$(tsv_field "$id")" "$(tsv_field "$wt")" \
-      "$(tsv_field "$harness")" "$(tsv_field "$kind")" "$pr" "$spawn" "$verb" "$at" "$until"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$(tsv_field "$id")" "$(tsv_field "$wt")" \
+      "$(tsv_field "$harness")" "$(tsv_field "$kind")" "$pr" "$spawn" "$verb" "$at" "$until" "$ro"
   done
 }
 
@@ -723,7 +767,10 @@ def nn: map(select(. != null));
 def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif . >= 3600 then "\(. / 3600 | floor)h"
   elif . >= 60 then "\(. / 60 | floor)m" else "\(. | floor)s" end;
 ($lanes_tsv | rows | map({home: (.[0] | tonumber), id: .[1], key: "\(.[0]):\(.[1])", harness: (.[3] // ""),
-  kind: (.[4] // ""), pr: (.[5] == "1"), spawn: (.[6] | num), verb: (.[7] // ""), at: (.[8] | num), until: (.[9] | num)})) as $lanes
+  kind: (.[4] // ""), pr: (.[5] == "1"), spawn: (.[6] | num), verb: (.[7] // ""), at: (.[8] | num), until: (.[9] | num),
+  ro: (.[10] == "1")})) as $all_lanes
+| [ $all_lanes[] | select(.ro | not) ] as $lanes
+| ([ $all_lanes[] | select(.ro) ] | length) as $machine_ro
 | ($attr_tsv | rows | map({key: .[0], pid: .[1], mem_kb: ((.[2] | num) // 0), cpu_s: ((.[3] | num) // 0)})) as $attr
 | ($disks_tsv | rows | map({label: .[0], free_gb: (.[1] | num)}) | map(select(.free_gb != null))) as $disks
 | ($gpu_tsv | rows | map({name: .[0], util_pct: (.[1] | num), mem_used_gb: (.[2] | num), mem_total_gb: (.[3] | num)})) as $gpu
@@ -881,10 +928,26 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
          (if $l.until != null then "until:" + (($l.until - $now) | if . < 0 then "passed" else "+" + (. | dur) end) else empty end) ],
        next: ({finished: "cleanup", "no-agent": "recover", "handed-off": "retire-pane", parked: "review", quiet: "review"}[$cls])})
   | sort_by(({finished: 0, "no-agent": 1, "handed-off": 2, parked: 3, quiet: 4}[.class]), -(.mem_gb // 0), -.idle_s)) as $reclaim
+| [ $gates[] | select(.state == "closed" and .name != "cpu") ] as $ro_closed
+| ($ro_closed | map("\(.name): \(.what)" + (if .clear_count > 0 then " (clearing \(.clear_count) of \($reopen))" else "" end))) as $ro_gate_reasons
+| (if $measurable | not then ["memory unmeasurable: no memory probe"]
+   elif $mem_open <= 0 then ["memory: \($avail | n2) GB available, \($min_avail | r2) GB kept, \($young) starting, a lane needs \($fp.mem_gb) GB"]
+   else [] end) as $ro_mem_reasons
+| (if $dbind != null and $dbind.open <= 0 then ["disk: \($dbind.label) \($dbind.free_gb | n2) GB free, \($min_disk) GB kept, \($young) starting, a lane needs \($fp.disk_gb) GB"]
+   else [] end) as $ro_disk_reasons
+| (if $machine_ro >= $cfg.ro_cap then ["read-only-scouts: \($machine_ro) of \($cfg.ro_cap) read-only scouts"] else [] end) as $ro_cap_reasons
+| ($ro_gate_reasons + $ro_mem_reasons + $ro_disk_reasons + $ro_cap_reasons) as $ro_reasons
+| ([ ($ro_closed | map(.name)[]),
+     (if ($ro_mem_reasons | length) > 0 then "memory" else empty end),
+     (if ($ro_disk_reasons | length) > 0 then "disk" else empty end),
+     (if ($ro_cap_reasons | length) > 0 then "read-only-scouts" else empty end) ]
+   | if length == 0 then ["ok"] else . end) as $ro_names
 | {ledger: {schema: "fm-lane-footprint.v1", generated_epoch: $now, lanes: $ll, history: $history},
-   admit: (($closed | length) == 0 and $open > 0),
-   free_lanes: (if ($closed | length) == 0 then $open else 0 end),
-   names: $names, reasons: ($gate_reasons + $unmeasured_reasons + $budget_reasons),
+   admit: (if $read_only == 1 then (($ro_reasons | length) == 0) else (($closed | length) == 0 and $open > 0) end),
+   free_lanes: (if $read_only == 1 then (if ($ro_reasons | length) == 0 then ($cfg.ro_cap - $machine_ro) else 0 end)
+                elif ($closed | length) == 0 then $open else 0 end),
+   names: (if $read_only == 1 then $ro_names else $names end),
+   reasons: (if $read_only == 1 then $ro_reasons else ($gate_reasons + $unmeasured_reasons + $budget_reasons) end),
    doc: {budget: {lanes: ($mlanes + $open), open: $open, raw: $raw, machine_lanes: $mlanes, by: $by,
            binding: (if ($closed | length) > 0 then "gate" elif $damped_out then "damped" elif $bind == null then "unmeasurable" else $bind.key end),
            young: $young, damped: ($open < $raw),
@@ -955,7 +1018,7 @@ auto_budget() {
       i=$((i + 1))
     done
   fi
-  awk -F'\t' -v OFS='\t' '{print $1 ":" $2, $3}' "$tmp/lanes" > "$tmp/worktrees"
+  awk -F'\t' -v OFS='\t' '$11 != 1 {print $1 ":" $2, $3}' "$tmp/lanes" > "$tmp/worktrees"
 
   # Processes attributed to each lane's worktree.
   attr_ok=true
@@ -1028,7 +1091,7 @@ auto_budget() {
   # One lane's worktree size per publish, the least recently measured first.
   disk_sample=null
   if [ "$mode" = publish ]; then
-    v=$(awk -F'\t' '$1 == 0 && $3 != "" {print $2}' "$tmp/lanes" | jq -R . | jq -rs --argjson pl "$prev_ledger" '
+    v=$(awk -F'\t' '$1 == 0 && $3 != "" && $11 != 1 {print $2}' "$tmp/lanes" | jq -R . | jq -rs --argjson pl "$prev_ledger" '
       map({id: ., at: (($pl.lanes // {})[.].disk_epoch // 0)}) | sort_by(.at) | .[0].id // empty' 2>/dev/null) || v=
     if [ -n "$v" ]; then
       lstate=$(awk -F'\t' -v id="$v" '$1 == 0 && $2 == id {print $3; exit}' "$tmp/lanes")
@@ -1039,10 +1102,10 @@ auto_budget() {
   fi
 
   cfg=$(jq -cn --arg max_lanes "$max_lanes" --arg min_avail "$min_avail_gb" --arg min_disk "$min_disk_gb" \
-    --arg max_load1 "$max_load1" --arg gpu_min "$min_gpu_free_gb" '
+    --arg max_load1 "$max_load1" --arg gpu_min "$min_gpu_free_gb" --argjson ro_cap "$read_only_scouts_cap" '
     def num: if . == "" then null else tonumber end;
     {max_lanes: ($max_lanes | num), min_avail: ($min_avail | num), min_disk: ($min_disk | num), max_load1: ($max_load1 | num),
-     gpu_min: ($gpu_min | num)}')
+     gpu_min: ($gpu_min | num), ro_cap: $ro_cap}')
   vit=$(jq -cn --arg load5 "$LV_LOAD5" --arg c10 "$LV_PSI_CPU10" --arg m10 "$LV_PSI_MEM10" --arg m60 "$LV_PSI_MEM60" \
     --arg mf10 "$LV_PSI_MEMFULL10" --arg io10 "$LV_PSI_IO10" --arg io60 "$LV_PSI_IO60" --arg swapin "$LV_SWAPIN" \
     --arg vmpress "$LV_VMPRESS" --arg ac "$LV_ON_AC" --arg batt "$LV_BATT_PCT" --arg thermal "$LV_THERMAL" --arg wsl "$LV_WSL" \
@@ -1057,6 +1120,7 @@ auto_budget() {
     --rawfile disks_tsv "$tmp/disks" --arg gpu_tsv "$LV_GPU" --arg host_tsv "$host" \
     --argjson prev_ledger "$prev_ledger" --argjson prev_doc "$prev_doc" --argjson disk_sample "$disk_sample" \
     --argjson cfg "$cfg" --argjson vit "$vit" --argjson young_s "$YOUNG_S" --argjson reopen "$GATE_REOPEN_SAMPLES" \
+    --argjson read_only "$read_only" \
     --argjson grow "$( [ "$mode" = publish ] && echo 2 || echo 0)" \
     --argjson cores "$( [ "$cores" = unknown ] && echo null || echo "$cores")" \
     --argjson load1 "$( [ "$load1" = unknown ] && echo null || echo "$load1")" \
@@ -1106,7 +1170,8 @@ add_constraint() {  # <name> <reason> [published reason, default the reason]
 }
 if [ "$basis" = probe ]; then
   # In auto mode the gates own cpu, with hysteresis, and the budget owns memory and disk.
-  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint cpu "cpu: load $load1 on $cores cores"
+  # Read-only scouts skip only the cpu verdict.
+  [ "$probe_cpu" -eq 0 ] || [ "$cap_mode" = auto ] || [ "$read_only" -eq 1 ] || add_constraint cpu "cpu: load $load1 on $cores cores"
   [ "$probe_mem" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint memory "memory: $mem_free_pct% free"
   [ "$probe_disk" -eq 0 ] || [ "$cap_mode" = auto ] || add_constraint disk "disk: $disk_free_mb MB free"
 fi
@@ -1148,20 +1213,36 @@ case "$target" in
   none) reason=no-target ;;
   invalid) reason=invalid-target ;;
   *)
-    building=$((lanes - pr_ready))
-    free_lanes=$((target - building))
-    [ "$free_lanes" -ge 0 ] || free_lanes=0
-    if [ -n "$constraints" ]; then
-      free_lanes=0
-      reason=$constraints
-    elif [ "$free_lanes" -gt 0 ]; then
-      reason=ok
-      admit=true
+    if [ "$read_only" -eq 1 ]; then
+      ro_free=$((read_only_scouts_cap - read_only_scouts))
+      [ "$ro_free" -ge 0 ] || ro_free=0
+      if [ "$ro_free" -eq 0 ]; then
+        add_constraint read-only-scouts "read-only-scouts: $read_only_scouts of $read_only_scouts_cap read-only scouts"
+      fi
+      if [ -n "$constraints" ]; then
+        free_lanes=0
+        reason=$constraints
+      else
+        free_lanes=$ro_free
+        reason=ok
+        admit=true
+      fi
     else
-      reason=full
-      reasons="full: $building of $target lanes
+      building=$((lanes - pr_ready))
+      free_lanes=$((target - building))
+      [ "$free_lanes" -ge 0 ] || free_lanes=0
+      if [ -n "$constraints" ]; then
+        free_lanes=0
+        reason=$constraints
+      elif [ "$free_lanes" -gt 0 ]; then
+        reason=ok
+        admit=true
+      else
+        reason=full
+        reasons="full: $building of $target lanes
 "
-      pub_reasons=$reasons
+        pub_reasons=$reasons
+      fi
     fi
     ;;
 esac
@@ -1180,14 +1261,21 @@ fi
 
 # --- report -----------------------------------------------------------------
 if [ "$mode" = report ]; then
+  ro_tail=
+  if [ "$read_only_scouts" -gt 0 ] || [ "$read_only_scouts_cap_set" -eq 1 ]; then
+    ro_tail=" read_only_scouts=$read_only_scouts"
+    if [ "$cap_mode" = auto ] || { [ "$target" != none ] && [ "$target" != invalid ]; }; then
+      ro_tail="$ro_tail read_only_target=$read_only_scouts_cap"
+    fi
+  fi
   auto_tail=
   if [ -n "$auto_doc" ]; then
     auto_tail=" mode=auto budget=$(printf '%s' "$auto_doc" | jq -r '.budget.lanes')"
   elif [ "$cap_mode" = auto ]; then
     auto_tail=" mode=auto budget=unknown"
   fi
-  printf 'capacity: free_lanes=%s reason=%s lanes=%s target=%s secondmates=%s load1=%s cores=%s mem_free_pct=%s disk_free_mb=%s%s\n' \
-    "$free_lanes" "$reason" "$lanes" "$target" "$secondmates" "$load1" "$cores" "$mem_free_pct" "$disk_free_mb" "$auto_tail"
+  printf 'capacity: free_lanes=%s reason=%s lanes=%s target=%s secondmates=%s load1=%s cores=%s mem_free_pct=%s disk_free_mb=%s%s%s\n' \
+    "$free_lanes" "$reason" "$lanes" "$target" "$secondmates" "$load1" "$cores" "$mem_free_pct" "$disk_free_mb" "$ro_tail" "$auto_tail"
 
   if [ -n "$auto_doc" ]; then
     printf '%s' "$auto_doc" | jq -r --arg lanes "$lanes" '
@@ -1208,6 +1296,14 @@ if [ "$mode" = report ]; then
     invalid) echo "Lanes: $lanes running, target unreadable ($target_error)." ;;
     *) [ "$cap_mode" = auto ] || echo "Lanes: $lanes running of $target target, $free_lanes open.$([ "$pr_ready" -eq 0 ] || echo " $pr_ready of them only wait on their PR and do not count.")" ;;
   esac
+  if [ "$read_only_scouts" -gt 0 ] || [ "$read_only_scouts_cap_set" -eq 1 ]; then
+    ro_ids_csv=$(printf '%s' "$read_only_scout_ids" | paste -sd ',' - | sed 's/,/, /g')
+    if [ "$cap_mode" = auto ] || { [ "$target" != none ] && [ "$target" != invalid ]; }; then
+      echo "Read-only scouts: $read_only_scouts of $read_only_scouts_cap target (hold no ordinary lane)${ro_ids_csv:+: $ro_ids_csv}."
+    else
+      echo "Read-only scouts: $read_only_scouts (hold no ordinary lane)${ro_ids_csv:+: $ro_ids_csv}."
+    fi
+  fi
   [ "$secondmates" -eq 0 ] || echo "Secondmates: $secondmates (hold no lane)."
   mem_text="${mem_free_pct}%"; [ "$mem_free_pct" != unknown ] || mem_text=unknown
   disk_text="$disk_free_mb MB"; [ "$disk_free_mb" != unknown ] || disk_text=unknown
@@ -1329,6 +1425,8 @@ doc=$(jq -n \
   --arg captain "$captain" --argjson quota "$quota_json" \
   --arg min_avail "$min_avail_gb" --arg min_disk "$min_disk_gb" --arg max_load1 "$max_load1" \
   --arg admit "$admit" --arg free_lanes "$free_lanes" --arg reasons "$verdict_reasons" \
+  --argjson ro_count "$read_only_scouts" --argjson ro_cap "$read_only_scouts_cap" \
+  --argjson ro_cap_set "$read_only_scouts_cap_set" --arg ro_ids "$read_only_scout_ids" \
   --argjson auto "${auto_doc:-null}" --arg cap_mode "$cap_mode" '
   def num: if . == "" then null else tonumber + 0 end;
   def lines: split("\n") | map(select(. != ""));
@@ -1349,6 +1447,9 @@ doc=$(jq -n \
    limits: {min_avail_gb: ($min_avail | num), min_disk_gb: ($min_disk | num), max_load1: ($max_load1 | num)},
    verdict: {admit: ($admit == "true"), free_lanes: ($free_lanes | if . == "unknown" then null else tonumber end),
      reasons: ($reasons | lines)}}
+  | if $ro_count > 0 or $ro_cap_set == 1 then
+      .read_only_scouts = {count: $ro_count, target: (if $cap_status == "ok" or $cap_mode == "auto" then $ro_cap else null end), ids: ($ro_ids | lines)}
+    else . end
   | if $cap_mode != "auto" then . else (.cap.mode = "auto") + ($auto // {budget: null}) end') || {
   echo "fm-capacity: could not assemble the lane capacity document" >&2
   [ "$mode" = publish ] && exit 0

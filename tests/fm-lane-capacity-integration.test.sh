@@ -140,6 +140,14 @@ SH
   cat > "$fakebin/sysctl" <<SH
 #!/usr/bin/env bash
 case "\${2:-}" in
+  vm.loadavg)
+    if [ -f "$case_dir/v/load1" ]; then
+      l=\$(cat "$case_dir/v/load1")
+      echo "{ \$l \$l 1.00 }"
+    else
+      exec /usr/sbin/sysctl "\$@"
+    fi
+    ;;
   hw.memsize) echo 107374182400 ;;
   kern.memorystatus_level) cat "$case_dir/v/avail_gb" ;;
   *) exec /usr/sbin/sysctl "\$@" ;;
@@ -177,6 +185,13 @@ set_power() {
 set_mem() {
   printf '%s\n' "$2" > "$1/v/avail_gb"
   printf 'MemTotal:       104857600 kB\nMemAvailable:   %s kB\n' "$(( $2 * 1048576 ))" > "$1/proc/meminfo"
+}
+
+# set_load <case-dir> <load1>: injected 1m/5m load average on both Darwin and Linux.
+set_load() {
+  printf '%s\n' "$2" > "$1/v/load1"
+  rm -f "$1/proc/loadavg"
+  printf '%s %s 1.00 1/100 12345\n' "$2" "$2" > "$1/proc/loadavg"
 }
 
 # set_room <case-dir> <lanes>: injected memory with room for exactly <lanes>
@@ -241,6 +256,17 @@ spawn_ship() {  # <case-dir> <id> [pane-path]
     "$SPAWN" "$id" "$case_dir/project" --mode no-mistakes --yolo off 2>&1
 }
 
+spawn_scout() {  # <case-dir> <id> <pane-path|''> [extra-spawn-args...]
+  local case_dir=$1 id=$2 pane=${3:-}
+  shift 3
+  [ -n "$pane" ] || pane=$(new_worktree "$case_dir" "$id")
+  probe_env "$case_dir" env FM_ROOT_OVERRIDE='' FM_HOME="$case_dir/home" \
+    FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux \
+    FM_FAKE_PANE_PATH="$pane" FM_FAKE_CALL_LOG="$case_dir/calls.log" \
+    "$SPAWN" "$id" "$case_dir/project" --scout "$@" 2>&1
+}
+
 assert_admitted() {  # <case-dir> <id> <rc> <out> <label>
   expect_code 0 "$3" "$5: $4"
   assert_contains "$4" "spawned $2" "$5 did not launch the worker"
@@ -266,6 +292,70 @@ assert_deferred() {  # <case-dir> <id> <rc> <out> <label>
 # Admitted with room, deferred with exit 75 and the item still queued while a
 # gate is closed, deferred again while the gate is clearing, and admitted
 # once three clean publishes reopen it.
+# Read-only scouts through the real bin/fm-spawn.sh + bin/fm-capacity.sh gate:
+# high CPU load refuses ships and ordinary scouts, admits 1..4 read-only scouts
+# (recording read_only=1 in state/<id>.meta), refuses the 5th, refuses low
+# memory, refuses --read-only on ship, and lists them in the report without
+# counting them against ordinary lanes.
+test_read_only_scout_spawn_gate_end_to_end() {
+  local c out rc i report
+  c=$(make_case ro-gate ship-1 scout-ord ro-1 ro-2 ro-3 ro-4 ro-5 ro-lowmem)
+  auto_config "$c" 3
+  set_load "$c" 80.00
+  publish "$c"
+  assert_equals '[false,["cpu"]]' "$(doc "$c" '[.verdict.admit, [.gates[] | select(.state == "closed") | .name]]')" \
+    "high load (80 on 64 cores) must close the cpu gate"
+
+  # Ship with --read-only is refused immediately (exit 1).
+  rc=0
+  out=$(probe_env "$c" env FM_ROOT_OVERRIDE='' FM_HOME="$c/home" \
+    FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" FM_BACKEND=tmux \
+    FM_FAKE_PANE_PATH="$c/unused" FM_FAKE_CALL_LOG="$c/calls.log" \
+    "$SPAWN" ship-1 "$c/project" --mode no-mistakes --yolo off --read-only 2>&1) || rc=$?
+  expect_code 1 "$rc" "ship spawn with --read-only must be refused: $out"
+  assert_contains "$out" "--read-only applies only to --scout" "ship --read-only refusal must explain why"
+  assert_absent "$c/home/state/ship-1.meta" "refused ship --read-only must write no meta"
+
+  # Ordinary ship and ordinary scout are refused at high CPU load.
+  rc=0; out=$(spawn_ship "$c" ship-1 "$c/unused") || rc=$?
+  assert_deferred "$c" ship-1 "$rc" "$out" "a ship at high CPU load"
+  assert_contains "$out" "cpu:" "ship deferral at high CPU load must name cpu"
+  rc=0; out=$(spawn_scout "$c" scout-ord "$c/unused") || rc=$?
+  assert_deferred "$c" scout-ord "$rc" "$out" "an ordinary scout at high CPU load"
+  assert_contains "$out" "cpu:" "ordinary scout deferral at high CPU load must name cpu"
+
+  # 1..4 read-only scouts pass at high CPU load and record read_only=1 in meta.
+  for i in 1 2 3 4; do
+    rc=0; out=$(spawn_scout "$c" "ro-$i" "" --read-only) || rc=$?
+    assert_admitted "$c" "ro-$i" "$rc" "$out" "read-only scout ro-$i at high CPU load"
+    grep -Fxq 'kind=scout' "$c/home/state/ro-$i.meta" || fail "ro-$i meta must record kind=scout"
+    grep -Fxq 'read_only=1' "$c/home/state/ro-$i.meta" || fail "ro-$i meta must record read_only=1"
+  done
+
+  # 5th read-only scout is refused by the default cap of 4.
+  rc=0; out=$(spawn_scout "$c" ro-5 "$c/unused" --read-only) || rc=$?
+  assert_deferred "$c" ro-5 "$rc" "$out" "5th read-only scout at high CPU load"
+  assert_contains "$out" "read-only-scouts: 4 of 4 read-only scouts" "5th read-only scout deferral must name the cap"
+
+  # Capacity report lists all 4 read-only scouts while counting 0 ordinary lanes.
+  report=$(probe_env "$c" env FM_HOME="$c/home" "$CAPACITY" 2>&1)
+  assert_contains "$(printf '%s\n' "$report" | head -1)" 'lanes=0 ' "4 read-only scouts must not count as ordinary lanes"
+  assert_contains "$(printf '%s\n' "$report" | head -1)" 'read_only_scouts=4 read_only_target=4' \
+    "capacity report line must show read_only_scouts"
+  assert_contains "$report" 'Read-only scouts: 4 of 4 target (hold no ordinary lane): ro-1, ro-2, ro-3, ro-4.' \
+    "capacity report summary must list all 4 read-only scouts"
+
+  # Low memory still refuses a read-only scout even when under the read-only cap.
+  rm -f "$c/home/state/ro-"*.meta
+  set_room "$c" 0
+  rc=0; out=$(spawn_scout "$c" ro-lowmem "$c/unused" --read-only) || rc=$?
+  assert_deferred "$c" ro-lowmem "$rc" "$out" "a read-only scout under low memory"
+  assert_contains "$out" "memory:" "low-memory read-only scout deferral must name memory"
+
+  pass "real fm-spawn.sh + fm-capacity.sh: read-only scouts pass at high CPU load up to cap 4, 5th refuses, low memory refuses, ship and ordinary scout refuse as today, and --read-only refuses on ship"
+}
+
 test_spawn_gate_end_to_end() {
   local c out rc i
   c=$(make_case gate task-a task-b)
@@ -562,6 +652,7 @@ test_live_load_shrinks_and_recovers() {
 }
 
 test_spawn_gate_end_to_end
+test_read_only_scout_spawn_gate_end_to_end
 test_burst_of_spawns_never_exceeds_the_damped_budget
 test_watcher_publish_cycle_feeds_the_next_spawn
 test_idle_reclaim_from_real_workers

@@ -581,6 +581,99 @@ test_watcher_publishes_only_when_opted_in() {
   pass "the watcher publishes lane facts only for an opted-in home"
 }
 
+test_read_only_scouts_fixed_mode() {
+  local home fakebin out rc doc i
+  home=$(make_home ro-fixed 1 0)
+  # High CPU load (9.00 on 8 cores), healthy memory (60%) and disk (20 GB), ordinary cap full (1 of 1).
+  fakebin=$(make_probes "$TMP_ROOT/p-ro-high-cpu" 9.00 60 8 20971520)
+  printf '1\nadmit-spawns\n' > "$home/config/lane-capacity"
+
+  # Ordinary spawn gate is refused at high CPU load.
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate); rc=$?
+  expect_code 75 "$rc" "ordinary --spawn-gate must refuse at high CPU load: $out"
+  assert_contains "$out" 'cpu: load 9.00 on 8 cores' "ordinary refusal must name cpu"
+
+  # Read-only scout passes at high CPU load even when the ordinary lane cap is full.
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 0 "$rc" "read-only scout must pass --spawn-gate at high CPU load: $out"
+
+  # A ship meta with read_only=1 never qualifies as a read-only scout.
+  fm_write_meta "$home/state/ship-fake-ro.meta" "kind=ship" "mode=no-mistakes" "read_only=1"
+  out=$(run_capacity "$home" "$fakebin")
+  assert_contains "$(printf '%s\n' "$out" | head -1)" 'lanes=2 ' "a ship meta carrying read_only=1 must still count as an ordinary lane"
+  assert_not_contains "$out" 'read_only_scouts=' "a ship meta carrying read_only=1 must not count as a read-only scout"
+  rm -f "$home/state/ship-fake-ro.meta"
+
+  # Default read-only scout cap is 4: 1..4 pass (with 3 live, 4th passes; with 4 live, 5th refuses).
+  i=0
+  while [ "$i" -lt 3 ]; do
+    fm_write_meta "$home/state/ro-$i.meta" "kind=scout" "read_only=1"
+    i=$((i + 1))
+  done
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 0 "$rc" "4th read-only scout must pass at high CPU load: $out"
+  fm_write_meta "$home/state/ro-3.meta" "kind=scout" "read_only=1"
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 75 "$rc" "5th read-only scout must be refused: $out"
+  assert_contains "$out" 'read-only-scouts: 4 of 4 read-only scouts' "5th refusal must name the read-only scout cap"
+
+  # Read-only scouts do not count toward the ordinary lane cap, and are listed in the capacity report and JSON.
+  fakebin=$(make_probes "$TMP_ROOT/p-ro-low-cpu" 1.00 60 8 20971520)
+  printf '2\nadmit-spawns\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin"); rc=$?
+  expect_code 0 "$rc" "report with read-only scouts"
+  assert_contains "$(printf '%s\n' "$out" | head -1)" 'capacity: free_lanes=1 reason=ok lanes=1 target=2 secondmates=0 load1=1.00 cores=8 mem_free_pct=60 disk_free_mb=20480 read_only_scouts=4 read_only_target=4' \
+    "read-only scouts must not consume ordinary lanes and must appear on the report line"
+  assert_contains "$out" 'Read-only scouts: 4 of 4 target (hold no ordinary lane): ro-0, ro-1, ro-2, ro-3.' \
+    "capacity report must list live read-only scouts"
+  doc=$(capacity_doc "$home" "$fakebin")
+  assert_equals '[1,4,4,"ro-0,ro-1,ro-2,ro-3"]' \
+    "$(printf '%s\n' "$doc" | jq -c '[.lanes.count, .read_only_scouts.count, .read_only_scouts.target, (.read_only_scouts.ids | join(","))]')" \
+    "--json must keep ordinary lanes separate and list read_only_scouts"
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate); rc=$?
+  expect_code 0 "$rc" "ordinary spawn must still be admitted when 4 read-only scouts are running under target=2 with 1 ship: $out"
+
+  # Custom read-only-scouts config line overrides the default cap.
+  rm -f "$home/state/ro-2.meta" "$home/state/ro-3.meta"
+  printf '2\nadmit-spawns\nread-only-scouts 2\n' > "$home/config/lane-capacity"
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 75 "$rc" "custom read-only-scouts 2 must refuse a 3rd: $out"
+  assert_contains "$out" 'read-only-scouts: 2 of 2 read-only scouts' "custom cap refusal must name the configured cap"
+  printf '2\nadmit-spawns\nread-only-scouts 3\n' > "$home/config/lane-capacity"
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 0 "$rc" "custom read-only-scouts 3 must admit a 3rd: $out"
+
+  # Invalid read-only-scouts config values refuse as invalid config.
+  printf '2\nread-only-scouts nope\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin"); rc=$?
+  expect_code 1 "$rc" "non-integer read-only-scouts must be invalid"
+  assert_contains "$out" 'read-only-scouts needs one non-negative integer' "invalid read-only-scouts must name the error"
+  printf '2\nread-only-scouts 2\nread-only-scouts 3\n' > "$home/config/lane-capacity"
+  out=$(run_capacity "$home" "$fakebin"); rc=$?
+  expect_code 1 "$rc" "duplicate read-only-scouts must be invalid"
+  assert_contains "$out" 'read-only-scouts appears more than once' "duplicate read-only-scouts must be refused"
+
+  # Low memory and low disk still refuse read-only scouts.
+  rm -f "$home/state/ro-"*.meta
+  printf '2\nadmit-spawns\n' > "$home/config/lane-capacity"
+  fakebin=$(make_probes "$TMP_ROOT/p-ro-low-mem" 9.00 5 8 20971520)
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 75 "$rc" "low memory must refuse read-only scout: $out"
+  assert_contains "$out" 'memory: 5% free' "low memory refusal must name memory"
+  fakebin=$(make_probes "$TMP_ROOT/p-ro-low-disk" 9.00 60 8 1048576)
+  out=$(run_capacity_jq "$home" "$fakebin" --spawn-gate --read-only); rc=$?
+  expect_code 75 "$rc" "low disk must refuse read-only scout: $out"
+  assert_contains "$out" 'disk: 1024 MB free' "low disk refusal must name disk"
+
+  # --read-only on non-admission modes is a usage error (exit 2).
+  out=$(run_capacity_jq "$home" "$fakebin" --json --read-only); rc=$?
+  expect_code 2 "$rc" "--json --read-only must exit 2"
+  out=$(run_capacity_jq "$home" "$fakebin" --read-only); rc=$?
+  expect_code 2 "$rc" "bare report --read-only must exit 2"
+
+  pass "fixed mode: read-only scouts skip only cpu, obey read-only-scouts cap (default 4), still refuse low memory/disk, do not count against ordinary lanes, and appear in the report"
+}
+
 test_no_target_prints_counts_only
 test_no_target_never_prints_constrained_line
 test_target_yields_open_lanes_and_full
@@ -599,6 +692,7 @@ test_fixed_cap_scenarios
 test_publish_document
 test_captain_and_quota
 test_watcher_publishes_only_when_opted_in
+test_read_only_scouts_fixed_mode
 test_real_host_smoke
 
 echo '# all fm-capacity tests passed'
