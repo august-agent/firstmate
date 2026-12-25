@@ -771,9 +771,11 @@ if [ "$READ_ONLY" -eq 1 ]; then
   SCOUT_SETUP_LINES="This is a READ-ONLY SCOUT task: the deliverable is a written report, not a PR.
 Read-only scout contract: no builds, no tests, no compile.
 Inspect and read files only - do not run compilers, build tools, test suites, or package installs in the worktree."
+  SCOUT_PROMOTE_LINE="If your findings reveal work that should ship, say so in the report; read-only scouts are not promoted in place, so firstmate will spawn a fresh ship task under ordinary admission."
 else
   SCOUT_SETUP_LINES="This is a SCOUT task: the deliverable is a written report, not a PR.
 The worktree is your laboratory - install, run, edit, and make scratch commits freely; all of it is discarded at teardown."
+  SCOUT_PROMOTE_LINE="If your findings reveal work that should ship (e.g. you reproduced a bug and the fix is clear), say so in the report; firstmate may promote this task in place, and you would then receive mode-specific ship instructions as a follow-up message."
 fi
 cat > "$BRIEF" <<EOF
 You are a crewmate: an autonomous worker agent managed by firstmate. Work on your own; do not wait for a human.${STATUS_FIRST_SCOUT}
@@ -822,7 +824,7 @@ This exception permits only that command, not direct metadata edits, another tas
 If any captain call remains, ask firstmate to register the inventory and attest completion before you report done.
 If the command refuses, report the refusal to firstmate and stop rather than bypassing the completion gate.
 When the report is complete, append \`done [at=<epoch>]: {one-line conclusion}\` to the status file and stop.
-If your findings reveal work that should ship (e.g. you reproduced a bug and the fix is clear), say so in the report; firstmate may promote this task in place, and you would then receive mode-specific ship instructions as a follow-up message.
+$SCOUT_PROMOTE_LINE
 EOF
 append_brief_include
 if [ "$READ_ONLY" -eq 1 ]; then

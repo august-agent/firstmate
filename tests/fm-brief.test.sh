@@ -1899,6 +1899,10 @@ test_scout_read_only_contract() {
     "read-only scout brief must forbid builds, tests, and compile"
   assert_no_grep "install, run, edit, and make scratch commits freely" "$brief" \
     "read-only scout brief must not invite installs, runs, or edits"
+  assert_grep "not promoted in place" "$brief" \
+    "read-only scout brief must state it is not promoted in place"
+  assert_no_grep "may promote this task in place" "$brief" \
+    "read-only scout brief must not advertise in-place promotion"
 
   out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" normal-scout alpha --scout 2>&1); rc=$?
   expect_code 0 "$rc" "ordinary scout scaffold must still succeed (got: $out)"
@@ -1906,6 +1910,8 @@ test_scout_read_only_contract() {
     "ordinary scout scaffold output must stay unchanged"
   assert_grep "install, run, edit, and make scratch commits freely" "$home/data/normal-scout/brief.md" \
     "ordinary scout brief must stay unchanged"
+  assert_grep "may promote this task in place" "$home/data/normal-scout/brief.md" \
+    "ordinary scout brief must retain in-place promotion wording"
   assert_no_grep "READ-ONLY SCOUT" "$home/data/normal-scout/brief.md" \
     "ordinary scout brief must not carry the read-only scout header"
 

@@ -35,9 +35,10 @@
 # lanes counts ordinary task metadata records (ship and ordinary scout work,
 # including records not yet reconciled after an endpoint died).
 # Read-only scouts (kind=scout with read_only=1 in state/<id>.meta) do not
-# count toward ordinary lanes (fixed cap or auto max-lanes / young / damped /
-# footprint learning); when any are live or read-only-scouts is configured,
-# they are listed separately in the report (and in --json under
+# count toward ordinary lane caps, CPU startup reservations, ordinary damping,
+# or footprint learning, while young read-only scouts still reserve startup
+# memory and disk in auto mode; when any are live or read-only-scouts is
+# configured, they are listed separately in the report (and in --json under
 # read_only_scouts {count, target, ids}).
 # secondmates counts persistent secondmates separately; they hold no lane.
 #
@@ -827,7 +828,8 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
    source: (if ($hm | length) >= 5 then "learned" else "default" end),
    samples: ($hm | length)} as $fp
 | ($lanes | length) as $mlanes
-| ([ $lanes[] | select(.spawn != null and ($now - .spawn) >= 0 and ($now - .spawn) < $young_s) ] | length) as $young
+| ([ $lanes[] | select(.spawn != null and ($now - .spawn) >= 0 and ($now - .spawn) < $young_s) ] | length) as $young_cpu
+| ([ $all_lanes[] | select(.spawn != null and ($now - .spawn) >= 0 and ($now - .spawn) < $young_s) ] | length) as $young
 | ($avail != null) as $measurable
 | (if $cfg.min_avail != null then $cfg.min_avail elif $total != null then ([$total * 0.10, 2] | max) else 2 end) as $min_avail
 | (if $avail == null then null else (($avail - $min_avail - $young * $fp.mem_gb) / $fp.mem_gb | floor) end) as $mem_open
@@ -835,7 +837,7 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
 | (if $vit.wsl and $h != null and $h.cpu_pct != null and $cores != null
    then ([$loadavg, ($h.cpu_pct / 100 * $cores)] | nn | max) else $loadavg end) as $cpu_load
 | (if $cores == null or $cpu_load == null then null
-   else (($cores * 0.85 - $cpu_load - $young * $fp.cpu_cores) / $fp.cpu_cores | floor) end) as $cpu_open
+   else (($cores * 0.85 - $cpu_load - $young_cpu * $fp.cpu_cores) / $fp.cpu_cores | floor) end) as $cpu_open
 | ($cfg.min_disk // 10) as $min_disk
 | ($disks | map(. + {open: ((.free_gb - $min_disk - $young * $fp.disk_gb) / $fp.disk_gb | floor)})) as $dopen
 | (if ($dopen | length) == 0 then null else ($dopen | min_by(.open)) end) as $dbind
@@ -901,7 +903,7 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
 | (if ($closed | length) > 0 or $open > 0 or ($measurable | not) then []
    elif $damped_out then ["damped: \($since_publish) lanes started since the last publish against a published budget of \($prev_free)"]
    else [ (if $bind.key == "memory" then "memory: \($avail | n2) GB available, \($min_avail | r2) GB kept, \($young) starting, a lane needs \($fp.mem_gb) GB"
-      elif $bind.key == "cpu" then "cpu: load \($cpu_load | n2) of \($cores * 0.85 | r2) usable on \($cores) cores, \($young) starting, a lane needs \($fp.cpu_cores) core"
+      elif $bind.key == "cpu" then "cpu: load \($cpu_load | n2) of \($cores * 0.85 | r2) usable on \($cores) cores, \($young_cpu) starting, a lane needs \($fp.cpu_cores) core"
       elif $bind.key == "disk" then "disk: \($dbind.label) \($dbind.free_gb | n2) GB free, \($min_disk) GB kept, \($young) starting, a lane needs \($fp.disk_gb) GB"
       else "ceiling: \($mlanes) of \($cfg.max_lanes) lanes on this machine (max-lanes)" end) ] end) as $budget_reasons
 | ($unmeasured_reasons + (if $measurable or ($closed | length) > 0 or $open > 0 or $bind == null then []

@@ -763,10 +763,12 @@ test_read_only_scouts_auto_mode() {
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
   expect_code 0 "$rc" "read-only scout must pass auto --spawn-gate when only cpu/ceiling block: $out"
 
-  # Default cap of 4: 4 live read-only scouts refuse the 5th.
+  # Default cap of 4: 4 settled live read-only scouts refuse the 5th.
+  local old_gen
+  old_gen="s$(( $(date +%s) - 3600 )).1.1"
   i=0
   while [ "$i" -lt 4 ]; do
-    fm_write_meta "$home/state/ro-$i.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=s$(date +%s).1.1"
+    fm_write_meta "$home/state/ro-$i.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
     i=$((i + 1))
   done
   rc=0
@@ -788,8 +790,35 @@ test_read_only_scouts_auto_mode() {
   assert_equals '[0,0,4,4]' "$(json "$home" "$fakebin" '[.lanes.count, .budget.machine_lanes, .read_only_scouts.count, .read_only_scouts.target]')" \
     "auto json must exclude read-only scouts from machine_lanes and publish read_only_scouts"
 
+  # Young read-only scouts still reserve startup memory (for consecutive read-only
+  # admissions and subsequent ordinary admissions), without charging CPU budget.
+  rm -f "$home/state/ro-"*.meta
+  printf 'auto\nadmit-spawns\nmin-avail-gb 5\nmin-disk-gb 1\n' > "$home/config/lane-capacity"
+  set_v "$p" load1 9.50
+  set_v "$p" load5 8.50
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 0 "$rc" "1st read-only scout must pass when memory fits exactly 1 lane (8 GB avail, 5 GB kept): $out"
+  fm_write_meta "$home/state/ro-young.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=s$(date +%s).1.1"
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?
+  expect_code 75 "$rc" "2nd consecutive read-only scout must be refused by startup memory reservation: $out"
+  assert_contains "$out" 'memory: 8 GB available, 5 GB kept, 1 starting, a lane needs 2 GB' \
+    "consecutive read-only refusal must count the young read-only scout in memory"
+  set_v "$p" load1 1.00
+  set_v "$p" load5 1.00
+  rc=0
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate 2>&1) || rc=$?
+  expect_code 75 "$rc" "ordinary spawn must also see the young read-only scout startup memory reservation: $out"
+  assert_contains "$out" 'memory: 8 GB available, 5 GB kept, 1 starting, a lane needs 2 GB' \
+    "ordinary refusal must count the young read-only scout in memory"
+  assert_equals '[1,0,5]' "$(json "$home" "$fakebin" '[.budget.young, .budget.by.memory, .budget.by.cpu]')" \
+    "young read-only scout must reserve memory (0 open) without consuming cpu budget (still 5 open)"
+  rm -f "$home/state/ro-young.meta"
+
   # Custom read-only-scouts cap in auto mode.
-  rm -f "$home/state/ro-2.meta" "$home/state/ro-3.meta"
+  fm_write_meta "$home/state/ro-0.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
+  fm_write_meta "$home/state/ro-1.meta" "kind=scout" "read_only=1" "harness=claude" "spawn_gen=$old_gen"
   printf 'auto\nadmit-spawns\nread-only-scouts 2\nmin-avail-gb 4\nmin-disk-gb 1\n' > "$home/config/lane-capacity"
   rc=0
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" "$CAPACITY" --spawn-gate --read-only 2>&1) || rc=$?

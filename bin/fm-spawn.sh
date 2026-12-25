@@ -352,7 +352,9 @@
 #   config reread generations because the new agent reads the converged files.
 #   --scout records kind=scout in the task's meta (report deliverable, scratch worktree;
 #   see AGENTS.md task lifecycle); --read-only is accepted only with --scout
-#   (refused on ship, secondmate, and --relaunch), records read_only=1 in
+#   (refused on ship, secondmate, and --relaunch), requires the brief to carry
+#   the read-only scout contract (and refuses a read-only brief launched without
+#   --read-only) before lane capacity admission, records read_only=1 in
 #   state/<id>.meta, and passes --read-only to bin/fm-capacity.sh --spawn-gate;
 #   --secondmate records kind=secondmate and launches in a
 #   provisioned firstmate home; the default is kind=ship.
@@ -4689,6 +4691,25 @@ if [ -n "$SPAWN_PROJECT_CAPACITY" ]; then
   if [ "$FM_PROJECT_CAPACITY_OCCUPANTS" -ge "$SPAWN_PROJECT_CAPACITY" ]; then
     echo "deferred: project $(basename "$PROJ_ABS") admits $SPAWN_PROJECT_CAPACITY worker(s) at once on this machine ($FM_PROJECT_CAPACITY_FILE) and $FM_PROJECT_CAPACITY_OCCUPANTS already hold a place ($FM_PROJECT_CAPACITY_OCCUPANT_IDS); task $ID was not launched and its backlog item stays queued - dispatch it again once one of them records its ready PR or is cleaned up" >&2
     exit "$FM_PROJECT_CAPACITY_DEFER_EXIT"
+  fi
+fi
+# Validate read-only scout brief agreement before lane capacity admission so an
+# ordinary scout brief can never launch through the read-only CPU exemption, and
+# a read-only scout brief cannot launch as an ordinary lane or ship.
+if [ "$RELAUNCH" -eq 0 ] && { [ "$KIND" = ship ] || [ "$KIND" = scout ]; }; then
+  if [ "$READ_ONLY" -eq 1 ]; then
+    [ -f "$BRIEF" ] || {
+      echo "error: task $ID has no brief at inaccessible data path $BRIEF" >&2
+      exit 1
+    }
+    if ! grep -Fxq 'Read-only scout contract: no builds, no tests, no compile.' "$BRIEF" ||
+      grep -Fq 'install, run, edit, and make scratch commits freely' "$BRIEF"; then
+      echo "error: $BRIEF lacks the read-only scout contract ('Read-only scout contract: no builds, no tests, no compile.') or still permits builds/edits; scaffold it with bin/fm-brief.sh --scout --read-only before spawning with --read-only" >&2
+      exit 1
+    fi
+  elif [ -f "$BRIEF" ] && grep -Fxq 'Read-only scout contract: no builds, no tests, no compile.' "$BRIEF"; then
+    echo "error: $BRIEF carries the read-only scout contract but the spawn does not pass --scout --read-only; pass --scout --read-only or re-scaffold the brief" >&2
+    exit 1
   fi
 fi
 # Lane capacity admission (opt-in; bin/fm-capacity.sh owns the verdict and

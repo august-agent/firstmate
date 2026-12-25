@@ -1151,8 +1151,8 @@ While the file exists, the watcher runs `bin/fm-capacity.sh --publish` detached 
 Publishing is best-effort and never changes what the watcher does.
 `bin/fm-capacity.sh --admit` checks the same verdict: it exits 0 when the verdict admits or the file is absent, and reports the reasons on stderr with exit 75 when it does not.
 Only with `admit-spawns` does `bin/fm-spawn.sh` ask it, as `--spawn-gate`, before a fresh ship or scout: a refusal defers the spawn with exit 75 and leaves the task queued, and a malformed file that names `admit-spawns`, or a file that exists but cannot be read, refuses spawns rather than guessing; without that key no spawn reads the verdict, and nothing in the environment skips it.
-For a `--scout --read-only` spawn, `bin/fm-spawn.sh` passes `--read-only` to `--spawn-gate`: the gate skips only the `cpu` verdict and checks live read-only scouts against `read-only-scouts` (default 4), while memory, disk, and every other limit and gate still refuse.
-Ship tasks and ordinary scouts never qualify for `--read-only`.
+For a `--scout --read-only` spawn, `bin/fm-spawn.sh` verifies that the brief carries the read-only scout contract before admission and passes `--read-only` to `--spawn-gate`: the gate skips only the `cpu` verdict and checks live read-only scouts against `read-only-scouts` (default 4), while memory (including young startup reservations), disk, and every other limit and gate still refuse.
+Ship tasks and ordinary scouts never qualify for `--read-only`, and `bin/fm-promote.sh` refuses to promote a read-only scout in place (spawn a fresh ship task instead).
 The script's header owns the report line, the published document's fields, the verdict, the auto budget's rules and thresholds, the beat freshness rules, the host-constraint thresholds, and the probe fallbacks; `bin/fm-lane-vitals-lib.sh` owns how each vital is measured.
 
 ## Correlated reply child state (config/reply-child-state)

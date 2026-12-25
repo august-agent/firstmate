@@ -71,6 +71,25 @@ Delivery contract: mode=no-mistakes
 EOF
 }
 
+write_ro_scout_brief() {  # <home> <id>
+  mkdir -p "$1/data/$2"
+  cat > "$1/data/$2/brief.md" <<EOF
+# Task
+
+## Captain's intent
+
+Inspect code for $2.
+
+## Firstmate spec
+
+Exercise read-only scout lane capacity admission.
+
+# Setup
+This is a READ-ONLY SCOUT task: the deliverable is a written report, not a PR.
+Read-only scout contract: no builds, no tests, no compile.
+EOF
+}
+
 add_item() {  # <home> <id>
   [ "$HAVE_TASKS_AXI" = 1 ] || return 0
   tasks-axi add "$2" "item for $2" --kind ship --file "$1/data/backlog.md" >/dev/null
@@ -292,19 +311,34 @@ assert_deferred() {  # <case-dir> <id> <rc> <out> <label>
 # Admitted with room, deferred with exit 75 and the item still queued while a
 # gate is closed, deferred again while the gate is clearing, and admitted
 # once three clean publishes reopen it.
-# Read-only scouts through the real bin/fm-spawn.sh + bin/fm-capacity.sh gate:
-# high CPU load refuses ships and ordinary scouts, admits 1..4 read-only scouts
-# (recording read_only=1 in state/<id>.meta), refuses the 5th, refuses low
-# memory, refuses --read-only on ship, and lists them in the report without
-# counting them against ordinary lanes.
+# Read-only scouts through the real bin/fm-spawn.sh + bin/fm-capacity.sh +
+# bin/fm-promote.sh paths:
+# - mismatched brief (ordinary scout brief with --read-only, or read-only brief
+#   without --read-only) is refused before admission
+# - high CPU load refuses ships and ordinary scouts, admits 1..4 read-only
+#   scouts (recording read_only=1 in state/<id>.meta), refuses the 5th
+# - promoting a read-only scout under high CPU load is refused (fresh ship
+#   spawn required)
+# - consecutive admissions with memory room for only 1 worker reserve startup
+#   memory for young read-only scouts (both for a 2nd read-only scout and for
+#   a subsequent ordinary ship)
+# - low memory refuses read-only scouts, --read-only refuses on ship, and the
+#   report lists read-only scouts without counting them against ordinary lanes.
 test_read_only_scout_spawn_gate_end_to_end() {
-  local c out rc i report
-  c=$(make_case ro-gate ship-1 scout-ord ro-1 ro-2 ro-3 ro-4 ro-5 ro-lowmem)
-  auto_config "$c" 3
+  local c c2 out rc i report
+  c=$(make_case ro-gate ship-1 scout-ord scout-mismatch ro-1 ro-2 ro-3 ro-4 ro-5 ro-lowmem)
+  # Room for 5 default 2 GB workers so 4 consecutive rapid read-only launches hit
+  # the read-only-scouts cap of 4 rather than startup memory.
+  auto_config "$c" 5
   set_load "$c" 80.00
   publish "$c"
   assert_equals '[false,["cpu"]]' "$(doc "$c" '[.verdict.admit, [.gates[] | select(.state == "closed") | .name]]')" \
     "high load (80 on 64 cores) must close the cpu gate"
+
+  for i in 1 2 3 4 5; do
+    write_ro_scout_brief "$c/home" "ro-$i"
+  done
+  write_ro_scout_brief "$c/home" ro-lowmem
 
   # Ship with --read-only is refused immediately (exit 1).
   rc=0
@@ -316,6 +350,32 @@ test_read_only_scout_spawn_gate_end_to_end() {
   expect_code 1 "$rc" "ship spawn with --read-only must be refused: $out"
   assert_contains "$out" "--read-only applies only to --scout" "ship --read-only refusal must explain why"
   assert_absent "$c/home/state/ship-1.meta" "refused ship --read-only must write no meta"
+
+  # Mismatched briefs are refused before admission in both directions.
+  cat > "$c/home/data/scout-mismatch/brief.md" <<'EOF'
+# Task
+
+## Captain's intent
+
+Ordinary scout brief permitting builds.
+
+## Firstmate spec
+
+Run tests in the worktree.
+
+# Setup
+This is a SCOUT task: the deliverable is a written report, not a PR.
+The worktree is your laboratory - install, run, edit, and make scratch commits freely; all of it is discarded at teardown.
+EOF
+  rc=0; out=$(spawn_scout "$c" scout-mismatch "$c/unused" --read-only) || rc=$?
+  expect_code 1 "$rc" "ordinary scout brief with --scout --read-only must be refused before admission: $out"
+  assert_contains "$out" "lacks the read-only scout contract" "mismatched brief refusal must explain the missing contract"
+  assert_absent "$c/home/state/scout-mismatch.meta" "refused mismatched brief must write no meta"
+
+  rc=0; out=$(spawn_scout "$c" ro-1 "$c/unused") || rc=$?
+  expect_code 1 "$rc" "read-only scout brief without --read-only must be refused before admission: $out"
+  assert_contains "$out" "carries the read-only scout contract" "reverse mismatch refusal must name the contract"
+  assert_absent "$c/home/state/ro-1.meta" "refused reverse mismatch must write no meta"
 
   # Ordinary ship and ordinary scout are refused at high CPU load.
   rc=0; out=$(spawn_ship "$c" ship-1 "$c/unused") || rc=$?
@@ -332,6 +392,18 @@ test_read_only_scout_spawn_gate_end_to_end() {
     grep -Fxq 'kind=scout' "$c/home/state/ro-$i.meta" || fail "ro-$i meta must record kind=scout"
     grep -Fxq 'read_only=1' "$c/home/state/ro-$i.meta" || fail "ro-$i meta must record read_only=1"
   done
+
+  # Promoting a read-only scout in place under high CPU load is refused.
+  rc=0
+  out=$(probe_env "$c" env FM_ROOT_OVERRIDE='' FM_HOME="$c/home" \
+    FM_STATE_OVERRIDE='' FM_DATA_OVERRIDE='' FM_PROJECTS_OVERRIDE='' FM_CONFIG_OVERRIDE='' \
+    "$ROOT/bin/fm-promote.sh" ro-1 --mode no-mistakes --yolo off 2>&1) || rc=$?
+  expect_code 1 "$rc" "promoting a read-only scout under high load must be refused: $out"
+  assert_contains "$out" "read-only scout" "promotion refusal must name read-only scout"
+  assert_contains "$out" "spawn a fresh ship task instead" "promotion refusal must direct to a fresh ship spawn"
+  grep -Fxq 'kind=scout' "$c/home/state/ro-1.meta" || fail "refused promotion must leave kind=scout"
+  grep -Fxq 'read_only=1' "$c/home/state/ro-1.meta" || fail "refused promotion must leave read_only=1"
+  assert_absent "$c/home/data/ro-1/ship-instructions.md" "refused promotion must write no ship instructions"
 
   # 5th read-only scout is refused by the default cap of 4.
   rc=0; out=$(spawn_scout "$c" ro-5 "$c/unused" --read-only) || rc=$?
@@ -353,7 +425,27 @@ test_read_only_scout_spawn_gate_end_to_end() {
   assert_deferred "$c" ro-lowmem "$rc" "$out" "a read-only scout under low memory"
   assert_contains "$out" "memory:" "low-memory read-only scout deferral must name memory"
 
-  pass "real fm-spawn.sh + fm-capacity.sh: read-only scouts pass at high CPU load up to cap 4, 5th refuses, low memory refuses, ship and ordinary scout refuse as today, and --read-only refuses on ship"
+  # Consecutive admissions with memory room for only 1 worker: 1st read-only
+  # scout passes, 2nd consecutive read-only scout is deferred on memory (1
+  # starting), and a subsequent ordinary ship is also deferred on memory.
+  c2=$(make_case ro-mem-burst ro-mem-1 ro-mem-2 ship-after-ro)
+  auto_config "$c2" 1
+  set_load "$c2" 80.00
+  write_ro_scout_brief "$c2/home" ro-mem-1
+  write_ro_scout_brief "$c2/home" ro-mem-2
+  rc=0; out=$(spawn_scout "$c2" ro-mem-1 "" --read-only) || rc=$?
+  assert_admitted "$c2" ro-mem-1 "$rc" "$out" "1st read-only scout with room for 1 worker"
+  rc=0; out=$(spawn_scout "$c2" ro-mem-2 "$c2/unused" --read-only) || rc=$?
+  assert_deferred "$c2" ro-mem-2 "$rc" "$out" "2nd consecutive read-only scout with room for only 1 worker"
+  assert_contains "$out" "memory:" "2nd consecutive read-only scout must be deferred on memory"
+  assert_contains "$out" "1 starting" "2nd consecutive read-only scout must see the young read-only scout"
+  set_load "$c2" 1.00
+  rc=0; out=$(spawn_ship "$c2" ship-after-ro "$c2/unused") || rc=$?
+  assert_deferred "$c2" ship-after-ro "$rc" "$out" "ordinary ship after a young read-only scout used the 1-worker memory budget"
+  assert_contains "$out" "memory:" "ordinary ship must be deferred on memory"
+  assert_contains "$out" "1 starting" "ordinary ship must see the young read-only scout reservation"
+
+  pass "real fm-spawn.sh + fm-capacity.sh + fm-promote.sh: brief contract enforced, read-only scouts pass at high CPU load up to cap 4 with startup memory reservations, promotion refused under high load, 5th refuses, low memory refuses, ship/ordinary scout refuse as today"
 }
 
 test_spawn_gate_end_to_end() {
